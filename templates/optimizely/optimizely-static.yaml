@@ -1,0 +1,29 @@
+id: optimizely-static
+
+info:
+  name: Optimizely static inventory
+  author: connectivity-test-zone
+  severity: info
+  description: Current-page evidence only; a hypothesis requiring validation.
+  tags: optimizely,supply-chain,inventory
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}"
+    redirects: true
+    max-redirects: 10
+    matchers:
+      - type: word
+        part: body
+        condition: or
+        words:
+          - "cdn.optimizely.com/js/"
+          - "cdn-pci.optimizely.com"
+    extractors:
+      - type: regex
+        name: optimizely-project-id
+        part: body
+        group: 1
+        regex:
+          - '/js/([0-9]+)\.js'

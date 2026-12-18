@@ -1,0 +1,29 @@
+id: optimizely-static-indicators
+
+info:
+  name: Optimizely static supply chain indicators
+  author: connectivity-test-zone
+  severity: high
+  description: Current-page evidence only; a hypothesis requiring validation.
+  tags: optimizely,supply-chain,inventory
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}"
+    redirects: true
+    max-redirects: 10
+    matchers:
+      - type: word
+        part: body
+        condition: or
+        words:
+          - "1688360.cc"
+          - "webshell.lol"
+    extractors:
+      - type: regex
+        name: optimizely-project-id
+        part: body
+        group: 1
+        regex:
+          - '/js/([0-9]+)\.js'

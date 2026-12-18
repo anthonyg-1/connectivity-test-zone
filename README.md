@@ -426,6 +426,7 @@ Options:
   -nu, --nuclei           Run nuclei against discovered HTTP/HTTPS endpoints.
   --nuclei-severities     Nuclei severities to include.
                           Default: info,low,medium,high,critical
+  --nuclei-headless       Enable headless Nuclei templates (requires Chrome/Chromium).
   --nuclei-templates      Optional nuclei template path.
   -zap, --zap             Run OWASP ZAP baseline scan through Docker against
                           discovered HTTP/HTTPS endpoints.
@@ -802,3 +803,62 @@ ruff check /tmp/connectivity-test-zone-embedded-*.py
 ruff format --check /tmp/connectivity-test-zone-embedded-*.py
 python3 -m py_compile /tmp/connectivity-test-zone-embedded-*.py
 ```
+
+## Node2Shell banner assessment
+
+Use `--node2shell` to collect HTTP evidence and assess CVE-2026-111497 from
+explicit Node.js runtime banners:
+
+```bash
+./connectivity-test-zone.sh -df domains.txt --node2shell -p 80,443 -oj -od results/node2shell
+```
+
+Each responding endpoint includes a `node2shell` assessment and evidence. Node.js
+22 before 22.23.4, 24 before 24.22.1, and 26 before 26.12.1 are flagged as
+`potentially_affected`. End-of-life release lines through 25 are also flagged,
+with `end_of_life` in their version evidence, following the Node.js advisory's
+policy for unsupported releases. Unknown future branches remain unmapped.
+An explicit fixed version gives `patched_version_indicated`. Framework banners
+such as Express give `runtime_version_unknown`; absent indicators give
+`inconclusive`. Unreachable endpoints have `checked: false`.
+
+The assessment sends ordinary GET requests and restricts redirects to supplied
+domains. It does not send malformed Brotli data or confirm exploitability.
+Response compression does not prove incoming Brotli decompression. Banners can
+be stale or spoofed, vendor backports may exist, and proxies may hide origins.
+Verify runtime inventory and untrusted decompression paths for confirmation.
+See the [Node.js October 2026 security advisory](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases).
+
+## Optimizely detection
+
+The templates in `templates/optimizely/` show current Optimizely Web
+Experimentation use. They do not show what a site served on November 16, 2026.
+The headless template finds tags that Google Tag Manager adds; the static
+template does not execute JavaScript and cannot find those dynamically added tags.
+
+```bash
+connectivity-test-zone.sh -df domains.txt -oj -nu --nuclei-headless --nuclei-templates templates/optimizely/
+```
+
+`--nuclei-headless` enables Nuclei and passes `-headless`. Install Chromium or
+Google Chrome first. Browser scans wait for page load and five additional seconds;
+the wrapper increases the scan timeout in this mode. Without the option, existing
+Nuclei behavior is unchanged. These checks are separate from `--http-evidence`.
+
+`optimizely-static` and `optimizely-headless` report informational inventory.
+`optimizely-self-hosted` reports a possible self-hosted deployment when
+`window.optimizely` exists without either official CDN in the script URLs.
+The static template extracts project IDs from `/js/<digits>.js` snippet URLs.
+
+Separate high-severity templates (`optimizely-static-indicators` and
+`optimizely-headless-indicators`) check the supplied November 2026 indicators:
+`1688360.cc` and `webshell.lol`. The headless check also flags `.icu` hosts in
+script URLs or observed resource requests and extracts script/request URLs.
+A `.icu` host alone does not establish compromise. Browser collection is limited
+to the current page and observation window; consent gates, delayed loads, frames,
+and failed resource loads may limit visibility.
+
+All matches remain hypotheses requiring validation. Indicator matches receive
+high-priority hints; Optimizely use receives inventory hints and does not imply a
+vulnerability. Review captured evidence and deployment history to validate any
+relationship to the reported incident.
