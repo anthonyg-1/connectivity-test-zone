@@ -16,8 +16,10 @@ SERVICE_VERSION=false
 NSE=false
 NSE_SCRIPTS="default,safe"
 HTTP_EVIDENCE=false
+NODE2SHELL=false
 HTTP_TIMEOUT=10
 NUCLEI=false
+NUCLEI_HEADLESS=false
 NUCLEI_SEVERITIES="info,low,medium,high,critical"
 NUCLEI_TEMPLATES=""
 ZAP=false
@@ -96,6 +98,8 @@ Options:
   --nse                   Run nmap NSE scripts. Defaults to default,safe.
   --nse-scripts           NSE script set to use with --nse.
                           Default: ${NSE_SCRIPTS}
+  --node2shell            Assess Node2Shell (CVE-2026-111497) from HTTP banners.
+                          Implies --http-evidence; no exploit payloads.
   -he, --http-evidence    Collect basic HTTP response evidence and advisory
                           security header assessments.
   --http-timeout          HTTP request timeout in seconds.
@@ -103,6 +107,7 @@ Options:
   -nu, --nuclei           Run nuclei against discovered HTTP/HTTPS endpoints.
   --nuclei-severities     Nuclei severities to include.
                           Default: ${NUCLEI_SEVERITIES}
+  --nuclei-headless       Enable headless Nuclei templates (requires Chrome/Chromium).
   --nuclei-templates      Optional nuclei template path.
   -zap, --zap             Run OWASP ZAP baseline scan through Docker against
                           discovered HTTP/HTTPS endpoints.
@@ -176,6 +181,32 @@ check_dependencies() {
 
 	if [[ "$NUCLEI" == true ]]; then
 		required_commands+=(nuclei)
+	fi
+
+	if [[ "$NUCLEI_HEADLESS" == true ]]; then
+		local browser_found=false
+		local browser
+		for browser in chromium chromium-browser google-chrome google-chrome-stable chrome; do
+			if command -v "$browser" >/dev/null 2>&1; then
+				browser_found=true
+				break
+			fi
+		done
+		for browser in \
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+			"/Applications/Chromium.app/Contents/MacOS/Chromium" \
+			"$HOME"/.cache/rod/browser/chromium-*/chrome \
+			"$HOME"/.cache/rod/browser/chromium-*/Chromium.app/Contents/MacOS/Chromium \
+			"$HOME"/.cache/rod/browser/chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium \
+			"$HOME"/.cache/rod/browser/chromium-*/chrome-linux/chrome; do
+			if [[ -x "$browser" && ! -d "$browser" ]]; then
+				browser_found=true
+			fi
+		done
+		if [[ "$browser_found" != true ]]; then
+			echo "[-] --nuclei-headless requires Chromium or Google Chrome; install a browser before scanning." >&2
+			exit 1
+		fi
 	fi
 
 	if [[ "$ZAP" == true ]]; then
@@ -380,6 +411,11 @@ parse_args() {
 			NSE_SCRIPTS="${2:-}"
 			shift 2
 			;;
+		--node2shell)
+			NODE2SHELL=true
+			HTTP_EVIDENCE=true
+			shift
+			;;
 		-he | --http-evidence)
 			HTTP_EVIDENCE=true
 			shift
@@ -391,6 +427,11 @@ parse_args() {
 			;;
 		-nu | --nuclei)
 			NUCLEI=true
+			shift
+			;;
+		--nuclei-headless)
+			NUCLEI=true
+			NUCLEI_HEADLESS=true
 			shift
 			;;
 		--nuclei-severities)
@@ -719,7 +760,7 @@ fi
 
 RUN_DATETIME="$(date +"%m/%d/%Y %I:%M %p %Z" | sed -E 's#^0##; s#/0#/#; s# 0([0-9]):# \1:#')"
 
-python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" <<'PY'
+python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" <<'PY'
 import json
 import hashlib
 import html
@@ -754,11 +795,13 @@ whois_enabled = sys.argv[12] == "true"
 service_version_enabled = sys.argv[13] == "true"
 nse_enabled = sys.argv[14] == "true"
 nse_scripts = sys.argv[15]
+node2shell_enabled = len(sys.argv) > 27 and sys.argv[27] == "true"
 http_evidence_enabled = sys.argv[16] == "true"
 http_timeout_seconds = int(sys.argv[17])
 nuclei_enabled = sys.argv[18] == "true"
 nuclei_severities = sys.argv[19]
 nuclei_templates = sys.argv[20].strip()
+nuclei_headless = len(sys.argv) > 28 and sys.argv[28] == "true"
 zap_enabled = sys.argv[21] == "true"
 zap_image = sys.argv[22].strip()
 zap_spider_minutes = int(sys.argv[23])
@@ -1989,6 +2032,8 @@ def selected_header_values(headers) -> Dict[str, Optional[str]]:
         ),
         "cache-control": headers.get("Cache-Control"),
         "x-powered-by": headers.get("X-Powered-By"),
+        "x-node-version": headers.get("X-Node-Version"),
+        "x-nodejs-version": headers.get("X-Nodejs-Version"),
     }
 
 
@@ -2481,6 +2526,75 @@ def assess_security_headers(
     return results, summary, findings
 
 
+def assess_node2shell_exposure(headers: Dict[str, Optional[str]]) -> Dict[str, object]:
+    """Non-destructive banner triage; never infer incoming decoding from br responses."""
+    result = {
+        "checked": True,
+        "cve": "CVE-2026-111497",
+        "assessment": "inconclusive",
+        "evidence": [],
+    }
+    fixed = {22: (22, 23, 4), 24: (24, 22, 1), 26: (26, 12, 1)}
+    for name, raw in headers.items():
+        value = raw or ""
+        if name.lower() in ("x-node-version", "x-nodejs-version"):
+            value = "Node.js/" + value.lstrip("v")
+        matches = list(
+            re.finditer(
+                r"\bnode(?:\.js|js)?[ /:v-]+(\d+)\.(\d+)\.(\d+)(?![\d.])", value, re.I
+            )
+        )
+        for match in matches:
+            version = tuple(map(int, match.groups()))
+            threshold = fixed.get(version[0])
+            if threshold and version >= threshold:
+                assessment = "patched_version_indicated"
+            elif threshold or version[0] <= 25:
+                assessment = "potentially_affected"
+            else:
+                assessment = "unsupported_or_unmapped_version"
+            result["evidence"].append(
+                {
+                    "header": name,
+                    "value": raw,
+                    "detection_method": "http_version_banner",
+                    "version": ".".join(map(str, version)),
+                    "assessment": assessment,
+                    "fixed_version": ".".join(map(str, threshold))
+                    if threshold
+                    else None,
+                    "end_of_life": version[0] < 22 or version[0] in (23, 25),
+                }
+            )
+        if not matches and re.search(
+            r"\b(?:node(?:\.js|js)?|express|koa|next\.js)\b", value, re.I
+        ):
+            result["evidence"].append(
+                {
+                    "header": name,
+                    "value": value,
+                    "assessment": "runtime_version_unknown",
+                }
+            )
+    priorities = (
+        "potentially_affected",
+        "unsupported_or_unmapped_version",
+        "runtime_version_unknown",
+        "patched_version_indicated",
+    )
+    for assessment in priorities:
+        if any(e["assessment"] == assessment for e in result["evidence"]):
+            result["assessment"] = assessment
+            break
+    result["validation"] = (
+        "Verify installed runtime and vendor backports, and whether untrusted Brotli reaches a decoder. Banners and framework indicators do not confirm exploitability."
+    )
+    result["advisory"] = (
+        "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases"
+    )
+    return result
+
+
 def assess_php_cve_exposure(headers: Dict[str, Optional[str]]) -> List[Dict[str, object]]:
     """Banner-only triage; neither exploit verification nor a patch inventory."""
     findings = []
@@ -2540,6 +2654,10 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
         "php_cve_findings": [],
         "error": None,
     }
+    if globals().get("node2shell_enabled", False):
+        endpoint_result["node2shell"] = {
+            "checked": False, "assessment": "unreachable", "evidence": []
+        }
     request = urllib.request.Request(
         url,
         method="GET",
@@ -2547,12 +2665,31 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
     )
     context = ssl._create_unverified_context()
 
+    def open_response():
+        if not globals().get("node2shell_enabled", False):
+            return urllib.request.urlopen(
+                request, timeout=http_timeout_seconds, context=context
+            )
+
+        class ScopedRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                parsed = urllib.parse.urlsplit(newurl)
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme not in ("http", "https") or not any(
+                    host == d or host.endswith("." + d) for d in domains
+                ):
+                    raise urllib.error.HTTPError(
+                        req.full_url, code, "Redirect outside supplied domains", headers, fp
+                    )
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(
+            ScopedRedirect(), urllib.request.HTTPSHandler(context=context)
+        )
+        return opener.open(request, timeout=http_timeout_seconds)
+
     try:
-        with urllib.request.urlopen(
-            request,
-            timeout=http_timeout_seconds,
-            context=context,
-        ) as response:
+        with open_response() as response:
             body = response.read(HTTP_BODY_LIMIT_BYTES)
             status_code = response.getcode()
             final_url = response.geturl()
@@ -2597,6 +2734,20 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
             "error": None,
         }
     )
+
+    if globals().get("node2shell_enabled", False):
+        assessment = assess_node2shell_exposure({**selected_headers, "server": server_header})
+        endpoint_result["node2shell"] = assessment
+        if assessment["assessment"] == "potentially_affected":
+            append_hint(
+                target=url,
+                port=port,
+                severity_hint="high",
+                category="Node2Shell Exposure",
+                reason="Node.js version banner indicates potential CVE-2026-111497 exposure.",
+                validation=assessment["validation"],
+                evidence=assessment,
+            )
 
     for finding in php_cve_findings:
         append_hint(
@@ -2670,7 +2821,16 @@ def add_nuclei_hints(findings: List[Dict[str, object]]) -> None:
     for finding in findings:
         severity = str(finding.get("severity") or "").lower()
 
-        if severity not in {"medium", "high", "critical"}:
+        template_id = str(finding.get("template_id") or "")
+        inventory = template_id in {
+            "optimizely-static", "optimizely-headless", "optimizely-self-hosted"
+        }
+        indicator = template_id in {
+            "optimizely-static-indicators", "optimizely-headless-indicators"
+        }
+        if indicator:
+            severity = "high"
+        if not inventory and severity not in {"medium", "high", "critical"}:
             continue
 
         port_value = finding.get("port")
@@ -2685,13 +2845,17 @@ def add_nuclei_hints(findings: List[Dict[str, object]]) -> None:
         append_hint(
             target=target,
             port=port,
-            severity_hint=severity,
-            category="nuclei",
+            severity_hint="info" if inventory else severity,
+            category="inventory" if inventory else "nuclei",
             reason=(
+                "Current Optimizely use detected; inventory hypothesis requiring validation."
+                if inventory else
                 f"Nuclei reported {severity} finding '{title}'. "
                 "Treat this as a hypothesis requiring validation."
             ),
             validation=(
+                "Confirm current Optimizely deployment and ownership of any self-hosted script."
+                if inventory else
                 "Manually confirm exploitability, application context, and "
                 "whether the finding is a false positive."
             ),
@@ -2744,6 +2908,9 @@ def run_nuclei(urls: List[str]) -> Dict[str, object]:
         str(output_path),
     ]
 
+    if nuclei_headless:
+        cmd.append("-headless")
+
     if nuclei_templates:
         cmd.extend(["-t", nuclei_templates])
 
@@ -2758,7 +2925,7 @@ def run_nuclei(urls: List[str]) -> Dict[str, object]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
-            timeout=max(120, len(urls) * 45),
+            timeout=max(300, len(urls) * 120) if nuclei_headless else max(120, len(urls) * 45),
             text=True,
         )
     except subprocess.TimeoutExpired:
@@ -3206,6 +3373,7 @@ zap = run_zap_baseline(http_endpoint_urls)
 tool_metadata = {
     "schema_version": "2.0",
     "features_enabled": {
+        "node2shell": node2shell_enabled,
         "service_version": service_version_enabled,
         "nse": nse_enabled,
         "http_evidence": http_evidence_enabled,
@@ -3217,6 +3385,7 @@ tool_metadata = {
         "http_timeout": http_timeout_seconds,
         "nuclei_severities": nuclei_severities if nuclei_enabled else None,
         "nuclei_templates": nuclei_templates or None,
+        "nuclei_headless": nuclei_headless,
         "zap_image": zap_image if zap_enabled else None,
         "zap_spider_minutes": zap_spider_minutes if zap_enabled else None,
         "zap_timeout_minutes": zap_timeout_minutes if zap_enabled else None,

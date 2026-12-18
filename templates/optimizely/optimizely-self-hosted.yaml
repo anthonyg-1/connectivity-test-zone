@@ -1,0 +1,57 @@
+id: optimizely-self-hosted
+
+info:
+  name: Optimizely selfHosted browser detection
+  author: connectivity-test-zone
+  severity: info
+  description: Current-page evidence only; a hypothesis requiring validation.
+  tags: optimizely,supply-chain,inventory
+
+headless:
+  - steps:
+      - action: script
+        args:
+          hook: true
+          code: |
+            (() => {
+              window.__ctzRequests = [];
+              const record = value => { try { window.__ctzRequests.push(new URL(String(value), location.href).href); } catch (_) {} };
+              const originalFetch = window.fetch;
+              window.fetch = function(input, ...args) { record(input instanceof Request ? input.url : input); return originalFetch.call(this, input, ...args); };
+              const originalOpen = XMLHttpRequest.prototype.open;
+              XMLHttpRequest.prototype.open = function(method, url, ...args) { record(url); return originalOpen.call(this, method, url, ...args); };
+              new PerformanceObserver(list => list.getEntries().forEach(entry => record(entry.name))).observe({type: 'resource', buffered: true});
+              return () => {};
+            })()
+      - action: navigate
+        args:
+          url: "{{BaseURL}}"
+      - action: waitload
+      - action: sleep
+        args:
+          duration: 5
+      - action: script
+        name: optimizely_evidence
+        args:
+          code: |
+            () => {
+              const scripts = Array.from(document.querySelectorAll('script[src]'), node => node.src);
+              const requests = [...(window.__ctzRequests || []), ...performance.getEntriesByType('resource').map(entry => entry.name)];
+              const urls = [...new Set([...scripts, ...requests])];
+              const type = typeof window.optimizely;
+              const exists = type !== 'undefined';
+              const hosted = scripts.some(src => { try { return ['cdn.optimizely.com', 'cdn-pci.optimizely.com'].includes(new URL(src).hostname.toLowerCase()); } catch (_) { return false; } });
+              const indicators = urls.filter(src => { try { const host = new URL(src).hostname.toLowerCase(); return host === '1688360.cc' || host.endsWith('.1688360.cc') || host === 'webshell.lol' || host.endsWith('.webshell.lol') || host.endsWith('.icu'); } catch (_) { return false; } });
+              return JSON.stringify({optimizelyType: type, scripts, inventory: exists || scripts.some(src => src.toLowerCase().includes('optimizely')), selfHosted: exists && !hosted, indicators});
+            }
+    matchers:
+      - type: regex
+        part: optimizely_evidence
+        regex:
+          - '"selfHosted":true'
+    extractors:
+      - type: regex
+        name: script-and-request-urls
+        part: optimizely_evidence
+        regex:
+          - 'https?://[^"\s]+'
