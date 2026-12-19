@@ -57,6 +57,22 @@ class Node2ShellTests(unittest.TestCase):
                 self.assess({"server": banner})["assessment"], "potentially_affected"
             )
 
+    def test_missing_headers_are_not_evidence(self):
+        result = self.assess(
+            {
+                "server": None,
+                "x-powered-by": None,
+                "x-node-version": None,
+                "x-nodejs-version": "",
+            }
+        )
+        self.assertEqual(result["assessment"], "inconclusive")
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(
+            self.assess({"server": "nginx", "x-node-version": None})["assessment"],
+            "inconclusive",
+        )
+
     def test_old_and_unknown_branches(self):
         for major in (16, 18, 20, 21, 23, 25):
             with self.subTest(major=major):

@@ -2536,7 +2536,9 @@ def assess_node2shell_exposure(headers: Dict[str, Optional[str]]) -> Dict[str, o
     }
     fixed = {22: (22, 23, 4), 24: (24, 22, 1), 26: (26, 12, 1)}
     for name, raw in headers.items():
-        value = raw or ""
+        value = (raw or "").strip()
+        if not value:
+            continue
         if name.lower() in ("x-node-version", "x-nodejs-version"):
             value = "Node.js/" + value.lstrip("v")
         matches = list(
