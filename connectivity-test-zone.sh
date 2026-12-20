@@ -17,6 +17,7 @@ NSE=false
 NSE_SCRIPTS="default,safe"
 HTTP_EVIDENCE=false
 NODE2SHELL=false
+NEMESIIS=false
 HTTP_TIMEOUT=10
 NUCLEI=false
 NUCLEI_HEADLESS=false
@@ -100,6 +101,11 @@ Options:
                           Default: ${NSE_SCRIPTS}
   --node2shell            Assess Node2Shell (CVE-2026-111497) from HTTP banners.
                           Implies --http-evidence; no exploit payloads.
+  --nemesiis              Assess NemesIIS (CVE-2026-142748) exposure from HTTP
+                          banners and cookies: flags IIS/classic ASP.NET
+                          (.NET Framework) hosts. Implies --http-evidence.
+                          Cannot confirm the vuln or patch state; no exploit
+                          payloads.
   -he, --http-evidence    Collect basic HTTP response evidence and advisory
                           security header assessments.
   --http-timeout          HTTP request timeout in seconds.
@@ -413,6 +419,11 @@ parse_args() {
 			;;
 		--node2shell)
 			NODE2SHELL=true
+			HTTP_EVIDENCE=true
+			shift
+			;;
+		--nemesiis)
+			NEMESIIS=true
 			HTTP_EVIDENCE=true
 			shift
 			;;
@@ -760,7 +771,7 @@ fi
 
 RUN_DATETIME="$(date +"%m/%d/%Y %I:%M %p %Z" | sed -E 's#^0##; s#/0#/#; s# 0([0-9]):# \1:#')"
 
-python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" <<'PY'
+python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" <<'PY'
 import json
 import hashlib
 import html
@@ -796,6 +807,7 @@ service_version_enabled = sys.argv[13] == "true"
 nse_enabled = sys.argv[14] == "true"
 nse_scripts = sys.argv[15]
 node2shell_enabled = len(sys.argv) > 27 and sys.argv[27] == "true"
+nemesiis_enabled = len(sys.argv) > 29 and sys.argv[29] == "true"
 http_evidence_enabled = sys.argv[16] == "true"
 http_timeout_seconds = int(sys.argv[17])
 nuclei_enabled = sys.argv[18] == "true"
@@ -2034,7 +2046,27 @@ def selected_header_values(headers) -> Dict[str, Optional[str]]:
         "x-powered-by": headers.get("X-Powered-By"),
         "x-node-version": headers.get("X-Node-Version"),
         "x-nodejs-version": headers.get("X-Nodejs-Version"),
+        "x-aspnet-version": headers.get("X-AspNet-Version"),
+        "x-aspnetmvc-version": headers.get("X-AspNetMvc-Version"),
+        "set-cookie-names": cookie_names(headers),
     }
+
+
+def cookie_names(headers) -> Optional[str]:
+    """Comma-separated Set-Cookie names only; values are never retained."""
+    try:
+        cookies = headers.get_all("Set-Cookie") or []
+    except AttributeError:
+        single = headers.get("Set-Cookie")
+        cookies = [single] if single else []
+    names = sorted(
+        {
+            cookie.split("=", 1)[0].strip()
+            for cookie in cookies
+            if cookie and cookie.split("=", 1)[0].strip()
+        }
+    )
+    return ", ".join(names) or None
 
 
 def extract_title(body: bytes, headers) -> Optional[str]:
@@ -2597,6 +2629,74 @@ def assess_node2shell_exposure(headers: Dict[str, Optional[str]]) -> Dict[str, o
     return result
 
 
+def assess_nemesiis_exposure(headers: Dict[str, Optional[str]]) -> Dict[str, object]:
+    """Passive exposure triage for CVE-2026-142748 (NemesIIS).
+
+    Flags Microsoft IIS hosts that expose classic ASP.NET (.NET Framework)
+    indicators, the affected platform. It cannot confirm the vulnerability,
+    its preconditions, or the patch state: none of those are observable from
+    banners, and confirmation needs the installed .NET Framework build checked
+    on the host. ASP.NET Core and .NET 5+ are not affected. No exploit payload
+    is ever sent.
+    """
+    result = {
+        "checked": True,
+        "cve": "CVE-2026-142748",
+        "assessment": "not_indicated",
+        "evidence": [],
+    }
+    server = headers.get("server") or ""
+    iis = bool(re.search(r"microsoft-iis", server, re.I))
+    if iis:
+        result["evidence"].append(
+            {
+                "header": "server",
+                "value": server,
+                "detection_method": "http_banner",
+                "indicator": "iis_server_header",
+            }
+        )
+    framework = False
+    indicators = (
+        ("x-aspnet-version", r".", "aspnet_version_header"),
+        ("x-aspnetmvc-version", r".", "aspnet_mvc_version_header"),
+        ("x-powered-by", r"asp\.net", "aspnet_powered_by_header"),
+        (
+            "set-cookie-names",
+            r"ASP\.NET_SessionId|\.ASPXAUTH|\.ASPXANONYMOUS",
+            "aspnet_framework_cookie",
+        ),
+    )
+    for name, pattern, indicator in indicators:
+        value = (headers.get(name) or "").strip()
+        if value and re.search(pattern, value, re.I):
+            framework = True
+            result["evidence"].append(
+                {
+                    "header": name,
+                    "value": value,
+                    "detection_method": "http_banner",
+                    "indicator": indicator,
+                }
+            )
+    if framework:
+        result["assessment"] = "potentially_exposed"
+    elif iis:
+        result["assessment"] = "iis_aspnet_enablement_unknown"
+    result["validation"] = (
+        "Classic ASP.NET on .NET Framework is the affected platform, but banners "
+        "cannot confirm exposure: the vulnerability's preconditions and patch "
+        "state are not remotely observable, and headers may be stale, stripped, "
+        "or spoofed. Confirm the installed .NET Framework build against the "
+        "December 2026 fixed builds on the host. ASP.NET Core and .NET 5+ are not "
+        "affected. This check sends no exploit payload."
+    )
+    result["advisory"] = (
+        "https://cert.europa.eu/publications/security-advisories/2026-024"
+    )
+    return result
+
+
 def assess_php_cve_exposure(headers: Dict[str, Optional[str]]) -> List[Dict[str, object]]:
     """Banner-only triage; neither exploit verification nor a patch inventory."""
     findings = []
@@ -2658,6 +2758,10 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
     }
     if globals().get("node2shell_enabled", False):
         endpoint_result["node2shell"] = {
+            "checked": False, "assessment": "unreachable", "evidence": []
+        }
+    if globals().get("nemesiis_enabled", False):
+        endpoint_result["nemesiis"] = {
             "checked": False, "assessment": "unreachable", "evidence": []
         }
     request = urllib.request.Request(
@@ -2749,6 +2853,22 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
                 reason="Node.js version banner indicates potential CVE-2026-111497 exposure.",
                 validation=assessment["validation"],
                 evidence=assessment,
+            )
+
+    if globals().get("nemesiis_enabled", False):
+        nemesiis = assess_nemesiis_exposure(
+            {**selected_headers, "server": server_header}
+        )
+        endpoint_result["nemesiis"] = nemesiis
+        if nemesiis["assessment"] == "potentially_exposed":
+            append_hint(
+                target=url,
+                port=port,
+                severity_hint="high",
+                category="NemesIIS Exposure",
+                reason="IIS/classic ASP.NET (.NET Framework) indicators suggest potential CVE-2026-142748 exposure; requires host-side patch verification.",
+                validation=nemesiis["validation"],
+                evidence=nemesiis,
             )
 
     for finding in php_cve_findings:
@@ -3376,6 +3496,7 @@ tool_metadata = {
     "schema_version": "2.0",
     "features_enabled": {
         "node2shell": node2shell_enabled,
+        "nemesiis": nemesiis_enabled,
         "service_version": service_version_enabled,
         "nse": nse_enabled,
         "http_evidence": http_evidence_enabled,

@@ -829,6 +829,38 @@ be stale or spoofed, vendor backports may exist, and proxies may hide origins.
 Verify runtime inventory and untrusted decompression paths for confirmation.
 See the [Node.js October 2026 security advisory](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases).
 
+## NemesIIS exposure assessment
+
+Use `--nemesiis` to collect HTTP evidence and assess exposure to NemesIIS
+(CVE-2026-142748), an unauthenticated ASP.NET-on-.NET-Framework RCE under IIS:
+
+```bash
+./connectivity-test-zone.sh -df domains.txt --nemesiis -p 80,443,8080,8443 -oj -od results/nemesiis
+```
+
+Each responding endpoint includes a `nemesiis` assessment and evidence. The
+check is **passive**: it reads banners and Set-Cookie names only (cookie values
+are never retained) and sends no exploit payload. An endpoint is flagged
+`potentially_exposed` when it shows a classic ASP.NET (.NET Framework) indicator
+— an `X-AspNet-Version` or `X-AspNetMvc-Version` header, `X-Powered-By: ASP.NET`,
+or an `ASP.NET_SessionId`/`.ASPXAUTH`/`.ASPXANONYMOUS` cookie — since those are
+the affected platform; a `potentially_exposed` endpoint also raises a
+high-severity pentest hint. A `Microsoft-IIS` server header with no ASP.NET
+marker gives `iis_aspnet_enablement_unknown` (IIS alone does not confirm ASP.NET
+is enabled). Anything else, including ASP.NET Core / Kestrel (not affected),
+gives `not_indicated`. Unreachable endpoints have `checked: false`.
+
+**This does not confirm the vulnerability or the patch state, and it cannot.**
+NemesIIS has no published safe, remote patched-vs-unpatched test: the only
+public "detection" templates execute code in the IIS worker process (the same
+payload being mass-exploited) and are deliberately not used here. The
+vulnerability's preconditions and patch level are not observable from banners,
+which may also be stale, stripped, or spoofed. Treat a `potentially_exposed`
+result as a lead and confirm on the host: check the installed .NET Framework
+build against the December 2026 fixed builds (ASP.NET Core and .NET 5+ are not
+affected). See the
+[CERT-EU advisory 2026-024](https://cert.europa.eu/publications/security-advisories/2026-024).
+
 ## Optimizely detection
 
 The templates in `templates/optimizely/` show current Optimizely Web
