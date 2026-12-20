@@ -23,6 +23,7 @@ FUNCTIONS = {
     "assess_php_cve_exposure",
     "fetch_http_endpoint",
     "selected_header_values",
+    "cookie_names",
     "extract_title",
 }
 TREE = ast.parse(SOURCE)
