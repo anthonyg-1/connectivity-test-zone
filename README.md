@@ -24,6 +24,7 @@ administration. See [DISCLAIMER.md](DISCLAIMER.md) for details.
 - Tests selected TCP ports with `nmap`.
 - Optionally runs nmap service/version detection with `-sV --version-light`.
 - Optionally runs safe/default NSE scripts and stores structured script output.
+- Optionally checks VPN exposure: PPTP over TCP, and IKE/IPsec and L2TP over UDP.
 - Attempts a TLS handshake on each open port and records discovered certificate
   metadata.
 - Optionally collects HTTP response evidence, including selected headers, page
@@ -419,6 +420,9 @@ Options:
   --nse                   Run nmap NSE scripts. Defaults to default,safe.
   --nse-scripts           NSE script set to use with --nse.
                           Default: default,safe
+  --vpn                   Check VPN exposure: adds PPTP (TCP 1723) to the port
+                          list if missing and probes IKE/IPsec and L2TP on
+                          UDP 500, 1701, and 4500. Requires root.
   -he, --http-evidence    Collect basic HTTP response evidence and advisory
                           security header assessments.
   --http-timeout          HTTP request timeout in seconds.
@@ -441,7 +445,7 @@ Options:
   --rate-delay            Delay in seconds between optional evidence requests.
                           Default: 0
   -p,  --ports            Comma-separated ports to test
-                          Default: 20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017
+                          Default: 20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,1723,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017
   -oj, --outjson          Save JSON output to a file
   -od, --outdir           Output directory for JSON file
                           Only used when --outjson is present
@@ -474,6 +478,7 @@ Common runs:
 ./connectivity-test-zone.sh -d example.com -oj -sv --nse --nse-scripts "default,safe"
 ./connectivity-test-zone.sh -d example.com -oj -sv -he -nu
 ./connectivity-test-zone.sh -d example.com -oj -sv -he -nu -zap
+sudo ./connectivity-test-zone.sh -d example.com -oj --vpn
 ./connectivity-test-zone.sh --domain example.com --ports 22,80,443
 ./connectivity-test-zone.sh -d example.com -p 22,80,443
 ./connectivity-test-zone.sh --domain example.com --outjson
@@ -485,7 +490,7 @@ Common runs:
 Default ports:
 
 ```text
-20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017
+20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,1723,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017
 ```
 
 Use `--ports` or `-p` to override the default list.
@@ -586,6 +591,30 @@ Keep Nuclei rules current with `nuclei -ut`; as of 2026-10-21, the installed
 upstream template set v10.5.0 contains no dedicated checks for these CVEs.
 The built-in banner checks run independently of Nuclei and preserve its existing coverage.
 
+### VPN exposure checks
+
+PPTP (TCP 1723) is in the default port list. Use `--vpn` to also probe UDP 500
+(IKE), 1701 (L2TP), and 4500 (IPsec NAT-T). `--vpn` adds TCP 1723 when a custom
+`--ports` list omits it, and requires root because nmap UDP scans use raw sockets.
+
+```bash
+sudo ./connectivity-test-zone.sh -d example.com -oj -sv --vpn
+```
+
+UDP results are stored in each target's `vpn.udp_ports`, separate from the
+TCP-only `ports`, `services`, and `connected` fields. Scan problems are listed in
+`vpn.errors`. Read the `state` values as follows:
+
+- `open`: the service replied. Only this state adds a prioritization hint.
+- `open|filtered`: no reply. The port may be open or silently firewalled, so this
+  is inconclusive.
+- `closed` or `filtered`: nmap received an ICMP unreachable response.
+
+Many L2TP/IPsec servers accept L2TP only inside the IPsec tunnel, so UDP 1701 may
+not reply even when L2TP is in use. A reply on UDP 500 or 4500 indicates IPsec,
+but does not prove L2TP. An open TCP 1723 does not test GRE (IP protocol 47),
+which PPTP also needs. `--service-version` and `--nse` also apply to the UDP scan.
+
 ### Service and HTTP evidence
 
 Use `--service-version` or `-sv` to add nmap service/version evidence with
@@ -679,7 +708,8 @@ Sample HTTP evidence excerpt:
 
 ## Permissions
 
-The script uses `nmap -sS` when run as root and `nmap -sT` otherwise.
+The script uses `nmap -sS` when run as root and `nmap -sT` otherwise. `--vpn`
+adds an `nmap -sU` scan and exits with an error when not run as root.
 
 ## Output
 

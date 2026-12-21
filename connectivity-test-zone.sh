@@ -18,6 +18,7 @@ NSE_SCRIPTS="default,safe"
 HTTP_EVIDENCE=false
 NODE2SHELL=false
 NEMESIIS=false
+VPN=false
 HTTP_TIMEOUT=10
 NUCLEI=false
 NUCLEI_HEADLESS=false
@@ -29,7 +30,7 @@ ZAP_SPIDER_MINUTES=1
 ZAP_TIMEOUT_MINUTES=5
 ZAP_MAX_ENDPOINTS=10
 RATE_DELAY=0
-PORTS="20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017"
+PORTS="20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,1723,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017"
 OUTJSON=false
 OUTDIR=""
 JSON_FILENAME="connectivity-results.json"
@@ -106,6 +107,9 @@ Options:
                           (.NET Framework) hosts. Implies --http-evidence.
                           Cannot confirm the vuln or patch state; no exploit
                           payloads.
+  --vpn                   Check VPN exposure: adds PPTP (TCP 1723) to the port
+                          list if missing and probes IKE/IPsec and L2TP on
+                          UDP 500, 1701, and 4500. Requires root.
   -he, --http-evidence    Collect basic HTTP response evidence and advisory
                           security header assessments.
   --http-timeout          HTTP request timeout in seconds.
@@ -156,6 +160,7 @@ Examples:
   ${SCRIPT_NAME} -d example.com -oj -sv --nse --nse-scripts "default,safe"
   ${SCRIPT_NAME} -d example.com -oj -sv -he -nu
   ${SCRIPT_NAME} -d example.com -oj -sv -he -nu -zap
+  sudo ${SCRIPT_NAME} -d example.com -oj --vpn
   ${SCRIPT_NAME} --domain example.com --ports 22,80,443
   ${SCRIPT_NAME} -d example.com -p 22,80,443
   ${SCRIPT_NAME} --domain example.com --outjson
@@ -249,6 +254,15 @@ validate_input() {
 		echo "[-] Missing required domain or domains file." >&2
 		usage
 		exit 1
+	fi
+
+	if [[ "$VPN" == true && "${EUID}" -ne 0 ]]; then
+		echo "[-] --vpn requires root because nmap UDP scans need raw sockets; re-run with sudo." >&2
+		exit 1
+	fi
+
+	if [[ "$VPN" == true && ",${PORTS}," != *,1723,* ]]; then
+		PORTS="${PORTS},1723"
 	fi
 
 	if [[ -n "$DOMAINS_FILE" && ! -f "$DOMAINS_FILE" ]]; then
@@ -425,6 +439,10 @@ parse_args() {
 		--nemesiis)
 			NEMESIIS=true
 			HTTP_EVIDENCE=true
+			shift
+			;;
+		--vpn)
+			VPN=true
 			shift
 			;;
 		-he | --http-evidence)
@@ -771,7 +789,7 @@ fi
 
 RUN_DATETIME="$(date +"%m/%d/%Y %I:%M %p %Z" | sed -E 's#^0##; s#/0#/#; s# 0([0-9]):# \1:#')"
 
-python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" <<'PY'
+python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" <<'PY'
 import json
 import hashlib
 import html
@@ -808,6 +826,7 @@ nse_enabled = sys.argv[14] == "true"
 nse_scripts = sys.argv[15]
 node2shell_enabled = len(sys.argv) > 27 and sys.argv[27] == "true"
 nemesiis_enabled = len(sys.argv) > 29 and sys.argv[29] == "true"
+vpn_enabled = len(sys.argv) > 30 and sys.argv[30] == "true"
 http_evidence_enabled = sys.argv[16] == "true"
 http_timeout_seconds = int(sys.argv[17])
 nuclei_enabled = sys.argv[18] == "true"
@@ -872,6 +891,7 @@ SERVICE_EXPOSURE_HINTS = {
     5986: ("winrm", "External WinRM over TLS service is reachable.", "high"),
     1433: ("database", "External Microsoft SQL Server service is reachable.", "high"),
     1521: ("database", "External Oracle database service is reachable.", "high"),
+    1723: ("vpn", "External PPTP VPN service is reachable.", "high"),
     2379: ("etcd", "External etcd service is reachable.", "high"),
     2380: ("etcd", "External etcd peer service is reachable.", "high"),
     3306: ("database", "External MySQL service is reachable.", "high"),
@@ -882,6 +902,11 @@ SERVICE_EXPOSURE_HINTS = {
     9200: ("search", "External Elasticsearch service is reachable.", "high"),
     10250: ("kubernetes", "External kubelet service is reachable.", "high"),
     27017: ("database", "External MongoDB service is reachable.", "high"),
+}
+VPN_UDP_PORTS = {
+    500: ("ike", "External IKE/IPsec service responded.", "info"),
+    1701: ("l2tp", "External L2TP service responded outside IPsec.", "medium"),
+    4500: ("ipsec-nat-t", "External IPsec NAT-T service responded.", "info"),
 }
 HEADER_LOOKUP = {
     "strict_transport_security": "Strict-Transport-Security",
@@ -1597,6 +1622,97 @@ def scan_host(
     services = sorted(services, key=lambda item: int(item["port"]))
 
     return open_ports, services, nse, host_script_entries(root)
+
+
+def default_vpn_result() -> Dict[str, object]:
+    return {"checked": False, "udp_ports": [], "errors": []}
+
+
+def scan_vpn(hostname: str) -> Dict[str, object]:
+    """Probe VPN UDP ports; kept apart from TCP results used by TLS/HTTP checks."""
+    result = default_vpn_result()
+
+    if not vpn_enabled:
+        return result
+
+    result["checked"] = True
+
+    with tempfile.NamedTemporaryFile(
+        prefix="nmap-vpn-",
+        suffix=".xml",
+        dir=nmap_tmpdir,
+        delete=True,
+    ) as tmp:
+        cmd = [
+            "nmap",
+            "-sU",
+            "-Pn",
+            "--host-timeout",
+            f"{effective_nmap_timeout_seconds}s",
+            "-p",
+            ",".join(str(port) for port in VPN_UDP_PORTS),
+            "-oX",
+            tmp.name,
+        ]
+
+        if service_version_enabled:
+            cmd.extend(["-sV", "--version-light"])
+
+        if nse_enabled:
+            cmd.extend(["--script", nse_scripts])
+
+        cmd.append(hostname)
+
+        try:
+            completed = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=effective_nmap_timeout_seconds + 10,
+                text=True,
+            )
+        except subprocess.TimeoutExpired:
+            result["errors"].append("nmap UDP scan timed out.")
+            return result
+
+        if completed.returncode != 0:
+            detail = (completed.stderr or "").strip()[:500]
+            result["errors"].append(
+                f"nmap UDP scan exited with status {completed.returncode}: {detail}"
+            )
+            return result
+
+        try:
+            root = ET.parse(tmp.name).getroot()
+        except ET.ParseError:
+            result["errors"].append("Unable to parse nmap UDP scan output.")
+            return result
+
+    for port in root.findall(".//ports/port"):
+        state = port.find("state")
+        port_id = int(port.attrib.get("portid", "0"))
+
+        if state is None or port_id not in VPN_UDP_PORTS:
+            continue
+
+        entry = service_from_port(port, state, port_id)
+        entry["vpn_service"] = VPN_UDP_PORTS[port_id][0]
+        entry["reason"] = state.attrib.get("reason")
+        port_scripts = script_entries(port, port_id)
+
+        if port_scripts:
+            entry["nse"] = port_scripts
+
+        result["udp_ports"].append(entry)
+
+    if not result["udp_ports"]:
+        result["errors"].append(
+            "nmap returned no UDP port results; the host may have timed out."
+        )
+
+    result["udp_ports"].sort(key=lambda item: int(item["port"]))
+    return result
 
 
 def format_certificate_name(name_parts: tuple) -> str:
@@ -3361,6 +3477,32 @@ def add_exposure_hints(target: str, open_ports: List[int]) -> None:
         )
 
 
+def add_vpn_hints(target: str, vpn: Dict[str, object]) -> None:
+    for entry in vpn["udp_ports"]:
+        # open|filtered only means no reply, so it is not evidence of a service.
+        if entry["state"] != "open":
+            continue
+
+        _, reason, severity = VPN_UDP_PORTS[entry["port"]]
+        append_hint(
+            target=target,
+            port=entry["port"],
+            severity_hint=severity,
+            category="vpn",
+            reason=reason,
+            validation=(
+                "Confirm the VPN endpoint is expected and review its protocol, "
+                "authentication, and encryption settings."
+            ),
+            evidence={
+                "protocol": "udp",
+                "service": entry["vpn_service"],
+                "state": entry["state"],
+                "reason": entry["reason"],
+            },
+        )
+
+
 def add_service_version_hints(target: str, services: List[Dict[str, object]]) -> None:
     if not service_version_enabled:
         return
@@ -3451,6 +3593,7 @@ for index, target in enumerate(targets, start=1):
                 "ports": [],
                 "services": [],
                 "tls_certificates": [],
+                "vpn": default_vpn_result(),
                 "waf": default_waf_result(),
                 "http": default_http_result(),
                 "nse": [],
@@ -3460,12 +3603,14 @@ for index, target in enumerate(targets, start=1):
         continue
 
     open_ports, services, nse, host_nse = scan_host(target)
+    vpn = scan_vpn(target)
     tls_certificates = scan_tls_certificates(target, open_ports)
     waf = scan_waf(target, open_ports)
     http_candidates = http_endpoint_candidates(target, open_ports, services)
     http_endpoint_urls.extend(str(candidate["url"]) for candidate in http_candidates)
     http = collect_http_evidence(http_candidates)
     add_exposure_hints(target, open_ports)
+    add_vpn_hints(target, vpn)
     add_service_version_hints(target, services)
     add_tls_hints(target, tls_certificates)
     target_result = {
@@ -3476,6 +3621,7 @@ for index, target in enumerate(targets, start=1):
         "ports": open_ports,
         "services": services,
         "tls_certificates": tls_certificates,
+        "vpn": vpn,
         "waf": waf,
         "http": http,
         "nse": nse,
@@ -3497,6 +3643,7 @@ tool_metadata = {
     "features_enabled": {
         "node2shell": node2shell_enabled,
         "nemesiis": nemesiis_enabled,
+        "vpn": vpn_enabled,
         "service_version": service_version_enabled,
         "nse": nse_enabled,
         "http_evidence": http_evidence_enabled,
