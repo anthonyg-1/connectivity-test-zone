@@ -49,6 +49,26 @@ administration. See [DISCLAIMER.md](DISCLAIMER.md) for details.
 - Includes the local outbound source IP address and run date/time in the
   top-level JSON object.
 
+## Crash-safe progress (checkpoint and resume)
+
+With `--outjson`, each target's result is appended to
+`<outdir>/connectivity-results.checkpoint.jsonl` as soon as that target is
+scanned, and flushed to disk. A crash, kill, VPN drop, or Ctrl-C loses at most the
+target in progress. Use `--checkpoint FILE` to choose another path.
+
+If one target raises an error, the run records it in that target's
+`scan_error` field, discards its partial hints, and moves on to the next target.
+
+Rerun the same command with `--resume` to keep the targets already in the
+checkpoint and scan only the rest. A torn last line from a crash is ignored.
+Without `--resume`, a run starts a fresh checkpoint.
+
+```bash
+./connectivity-test-zone.sh -df targets.txt --php2shell -oj -od results/run1
+# crashed or interrupted? pick up where it stopped:
+./connectivity-test-zone.sh -df targets.txt --php2shell -oj -od results/run1 --resume
+```
+
 ## JSON schema
 
 ```json

@@ -36,6 +36,8 @@ RATE_DELAY=0
 PORTS="20,21,22,23,25,53,80,88,111,135,139,389,443,445,464,593,636,1433,1521,1723,2049,2379,2380,3268,3269,3306,3389,5432,5672,5900,5985,5986,6379,6443,8000,8080,8081,8433,8443,9000,9200,9389,10250,27017"
 OUTJSON=false
 OUTDIR=""
+CHECKPOINT=""
+RESUME=false
 JSON_FILENAME="connectivity-results.json"
 NMAP_TIMEOUT_SECONDS=60
 WAFW00F_TIMEOUT_SECONDS=30
@@ -150,6 +152,14 @@ Options:
   -p,  --ports            Comma-separated ports to test
                           Default: ${PORTS}
   -oj, --outjson          Save JSON output to a file
+  --checkpoint           Checkpoint file (JSON Lines). Each target's result is
+                          saved here as soon as it is scanned, so a crash or
+                          interruption loses at most the target in progress.
+                          Default with --outjson:
+                          <outdir>/connectivity-results.checkpoint.jsonl
+  --resume                Reuse targets already in the checkpoint and scan
+                          only the rest. Without it, a run starts a fresh
+                          checkpoint.
   -od, --outdir           Output directory for JSON file
                           Only used when --outjson is present
                           Default with --outjson: current directory
@@ -558,6 +568,15 @@ parse_args() {
 			OUTDIR="${2:-}"
 			shift 2
 			;;
+		--checkpoint)
+			require_option_value "$1" "${2:-}"
+			CHECKPOINT="${2:-}"
+			shift 2
+			;;
+		--resume)
+			RESUME=true
+			shift
+			;;
 		-h | --help)
 			usage
 			exit 0
@@ -763,6 +782,19 @@ SUBS="${WORKDIR}/subdomains.txt"
 JSON_TEMP="${WORKDIR}/${JSON_FILENAME}"
 NMAP_TMPDIR="${WORKDIR}/nmap"
 
+if [[ -z "$CHECKPOINT" && "$OUTJSON" == true ]]; then
+	CHECKPOINT="${OUTDIR:-.}"
+	CHECKPOINT="${CHECKPOINT%/}/${JSON_FILENAME%.json}.checkpoint.jsonl"
+fi
+if [[ "$RESUME" == true && -z "$CHECKPOINT" ]]; then
+	printf '[-] --resume needs --checkpoint or --outjson.\n' >&2
+	exit 1
+fi
+if [[ -n "$CHECKPOINT" ]]; then
+	mkdir -p "$(dirname "$CHECKPOINT")"
+	printf '%s Checkpointing results to: %s\n' "$INFO_PREFIX" "$CHECKPOINT" >&2
+fi
+
 mkdir -p "$NMAP_TMPDIR"
 : >"$SUBFINDER_RAW_SUBS"
 : >"$SUBS"
@@ -825,7 +857,7 @@ fi
 
 RUN_DATETIME="$(date +"%m/%d/%Y %I:%M %p %Z" | sed -E 's#^0##; s#/0#/#; s# 0([0-9]):# \1:#')"
 
-python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" "$PHP2SHELL" "$ACTIONABLE" "$ACTIONABLE_INTRUSIVE" <<'PY'
+python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" "$PHP2SHELL" "$ACTIONABLE" "$ACTIONABLE_INTRUSIVE" "$CHECKPOINT" "$RESUME" <<'PY'
 import json
 import hashlib
 import html
@@ -867,6 +899,8 @@ vpn_enabled = len(sys.argv) > 30 and sys.argv[30] == "true"
 php2shell_enabled = len(sys.argv) > 31 and sys.argv[31] == "true"
 actionable_enabled = len(sys.argv) > 32 and sys.argv[32] == "true"
 actionable_intrusive_enabled = len(sys.argv) > 33 and sys.argv[33] == "true"
+checkpoint_path = Path(sys.argv[34]) if len(sys.argv) > 34 and sys.argv[34] else None
+resume_enabled = len(sys.argv) > 35 and sys.argv[35] == "true"
 http_evidence_enabled = sys.argv[16] == "true"
 http_timeout_seconds = int(sys.argv[17])
 nuclei_enabled = sys.argv[18] == "true"
@@ -4487,33 +4521,25 @@ def finalize_actionable_findings(
 total = len(targets)
 http_endpoint_urls: List[str] = []
 
-for index, target in enumerate(targets, start=1):
-    print(
-        f"[{green_color}+{reset_color}] [{index}/{total}] Testing {target}",
-        file=sys.stderr,
-    )
-
+def scan_target(target: str) -> Dict[str, object]:
     ipaddress = resolve_ip(target)
     is_resolved = ipaddress is not None
 
     if not is_resolved:
-        results.append(
-            {
-                "target": target,
-                "ipaddress": "",
-                "resolved": False,
-                "connected": False,
-                "ports": [],
-                "services": [],
-                "tls_certificates": [],
-                "vpn": default_vpn_result(),
-                "waf": default_waf_result(),
-                "http": default_http_result(),
-                "nse": [],
-                "host_nse": [],
-            }
-        )
-        continue
+        return {
+            "target": target,
+            "ipaddress": "",
+            "resolved": False,
+            "connected": False,
+            "ports": [],
+            "services": [],
+            "tls_certificates": [],
+            "vpn": default_vpn_result(),
+            "waf": default_waf_result(),
+            "http": default_http_result(),
+            "nse": [],
+            "host_nse": [],
+        }
 
     open_ports, services, nse, host_nse = scan_host(target)
     vpn = scan_vpn(target)
@@ -4556,8 +4582,117 @@ for index, target in enumerate(targets, start=1):
     if ipinfo is not None:
         target_result["ipinfo"] = ipinfo
 
-    results.append(target_result)
-    rate_delay()
+    return target_result
+
+
+def failed_target_result(target: str, exc: BaseException) -> Dict[str, object]:
+    return {
+        "target": target,
+        "ipaddress": "",
+        "resolved": False,
+        "connected": False,
+        "ports": [],
+        "services": [],
+        "tls_certificates": [],
+        "vpn": default_vpn_result(),
+        "waf": default_waf_result(),
+        "http": default_http_result(),
+        "nse": [],
+        "host_nse": [],
+        "scan_error": f"{exc.__class__.__name__}: {exc}",
+    }
+
+
+def load_checkpoint(path: Path) -> Dict[str, Dict[str, object]]:
+    """Read checkpoint records by target; a torn last line from a crash is skipped."""
+    records: Dict[str, Dict[str, object]] = {}
+    if not path.exists():
+        return records
+    for line in path.read_text(errors="ignore").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get("target"), str):
+            records[record["target"]] = record
+    return records
+
+
+def write_checkpoint(handle, record: Dict[str, object]) -> None:
+    handle.write(json.dumps(record) + "\n")
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+checkpoint_records: Dict[str, Dict[str, object]] = {}
+checkpoint_handle = None
+if checkpoint_path is not None:
+    if resume_enabled:
+        checkpoint_records = load_checkpoint(checkpoint_path)
+        print(
+            f"[{green_color}+{reset_color}] Resuming: {len(checkpoint_records)} target(s) "
+            f"already in {checkpoint_path}",
+            file=sys.stderr,
+        )
+    checkpoint_handle = checkpoint_path.open("a" if resume_enabled else "w")
+
+def scan_all_targets(
+    targets: List[str],
+    checkpoint_records: Dict[str, Dict[str, object]],
+    checkpoint_handle,
+) -> None:
+    """Scan each target, checkpointing each result; one failure never ends the run."""
+    total = len(targets)
+    for index, target in enumerate(targets, start=1):
+        record = checkpoint_records.get(target)
+        if record is not None:
+            print(
+                f"[{green_color}+{reset_color}] [{index}/{total}] {target} (from checkpoint)",
+                file=sys.stderr,
+            )
+            results.append(record["result"])
+            prioritization_hints.extend(record.get("hints", []))
+            actionable_findings.extend(record.get("actionable", []))
+            http_endpoint_urls.extend(record.get("http_urls", []))
+            continue
+
+        print(
+            f"[{green_color}+{reset_color}] [{index}/{total}] Testing {target}",
+            file=sys.stderr,
+        )
+        marks = (len(prioritization_hints), len(actionable_findings), len(http_endpoint_urls))
+        try:
+            target_result = scan_target(target)
+        except Exception as exc:  # one bad target must not end the run
+            del prioritization_hints[marks[0]:]
+            del actionable_findings[marks[1]:]
+            del http_endpoint_urls[marks[2]:]
+            target_result = failed_target_result(target, exc)
+            print(
+                f"[!] {target}: scan failed ({target_result['scan_error']}); continuing.",
+                file=sys.stderr,
+            )
+
+        results.append(target_result)
+        if checkpoint_handle is not None:
+            write_checkpoint(
+                checkpoint_handle,
+                {
+                    "target": target,
+                    "result": target_result,
+                    "hints": prioritization_hints[marks[0]:],
+                    "actionable": actionable_findings[marks[1]:],
+                    "http_urls": http_endpoint_urls[marks[2]:],
+                },
+            )
+        if target_result.get("resolved"):
+            rate_delay()
+
+
+scan_all_targets(targets, checkpoint_records, checkpoint_handle)
+
+if checkpoint_handle is not None:
+    checkpoint_handle.close()
 
 results = sorted(results, key=lambda item: item["target"])
 nuclei = run_nuclei(http_endpoint_urls)
