@@ -18,6 +18,7 @@ NSE_SCRIPTS="default,safe"
 HTTP_EVIDENCE=false
 NODE2SHELL=false
 NEMESIIS=false
+PHP2SHELL=false
 VPN=false
 HTTP_TIMEOUT=10
 NUCLEI=false
@@ -102,6 +103,9 @@ Options:
                           Default: ${NSE_SCRIPTS}
   --node2shell            Assess Node2Shell (CVE-2026-111497) from HTTP banners.
                           Implies --http-evidence; no exploit payloads.
+  --php2shell             Assess PHP2Shell (CVE-2026-109618, CVE-2026-109619)
+                          from PHP version banners. Implies --http-evidence,
+                          which already runs this check; no exploit payloads.
   --nemesiis              Assess NemesIIS (CVE-2026-142748) exposure from HTTP
                           banners and cookies: flags IIS/classic ASP.NET
                           (.NET Framework) hosts. Implies --http-evidence.
@@ -433,6 +437,11 @@ parse_args() {
 			;;
 		--node2shell)
 			NODE2SHELL=true
+			HTTP_EVIDENCE=true
+			shift
+			;;
+		--php2shell)
+			PHP2SHELL=true
 			HTTP_EVIDENCE=true
 			shift
 			;;
@@ -789,7 +798,7 @@ fi
 
 RUN_DATETIME="$(date +"%m/%d/%Y %I:%M %p %Z" | sed -E 's#^0##; s#/0#/#; s# 0([0-9]):# \1:#')"
 
-python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" <<'PY'
+python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" "$PHP2SHELL" <<'PY'
 import json
 import hashlib
 import html
@@ -827,6 +836,7 @@ nse_scripts = sys.argv[15]
 node2shell_enabled = len(sys.argv) > 27 and sys.argv[27] == "true"
 nemesiis_enabled = len(sys.argv) > 29 and sys.argv[29] == "true"
 vpn_enabled = len(sys.argv) > 30 and sys.argv[30] == "true"
+php2shell_enabled = len(sys.argv) > 31 and sys.argv[31] == "true"
 http_evidence_enabled = sys.argv[16] == "true"
 http_timeout_seconds = int(sys.argv[17])
 nuclei_enabled = sys.argv[18] == "true"
@@ -2831,6 +2841,7 @@ def assess_php_cve_exposure(headers: Dict[str, Optional[str]]) -> List[Dict[str,
                 if any(item["cve"] == cve and item["version"] == version for item in findings):
                     continue
                 findings.append({
+                    "name": "PHP2Shell",
                     "cve": cve,
                     "version": version,
                     "assessment": "potentially_affected",
@@ -2843,7 +2854,12 @@ def assess_php_cve_exposure(headers: Dict[str, Optional[str]]) -> List[Dict[str,
                         "Banners may be stale or spoofed and vendor backports may fix older "
                         "versions. This check does not confirm exploitability."
                     ),
-                    "recommendation": "Install a vendor-patched PHP package or upgrade to a fixed supported release.",
+                    "recommendation": (
+                        "Install a vendor-patched PHP package or upgrade to a fixed supported "
+                        "release. No configuration change fully mitigates PHP2Shell. For the "
+                        "related CVE-2026-115560 vector, set session.upload_progress.enabled=0 "
+                        "until a fixed release is installed."
+                    ),
                 })
     return findings
 
@@ -2993,7 +3009,7 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
             port=port,
             severity_hint="high",
             category="PHP CVE Exposure",
-            reason=f"PHP {finding['version']} banner indicates potential {finding['cve']} exposure; requires validation.",
+            reason=f"PHP {finding['version']} banner indicates potential PHP2Shell ({finding['cve']}) exposure; requires validation.",
             validation=str(finding["validation"]),
             evidence=finding,
         )
@@ -3643,6 +3659,7 @@ tool_metadata = {
     "features_enabled": {
         "node2shell": node2shell_enabled,
         "nemesiis": nemesiis_enabled,
+        "php2shell": php2shell_enabled or http_evidence_enabled,
         "vpn": vpn_enabled,
         "service_version": service_version_enabled,
         "nse": nse_enabled,
