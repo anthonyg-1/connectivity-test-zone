@@ -829,6 +829,7 @@ python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_D
 import json
 import hashlib
 import html
+import http.client
 import os
 import re
 import socket
@@ -2992,8 +2993,11 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
         ValueError,
         ssl.SSLError,
         urllib.error.URLError,
+        http.client.HTTPException,
     ) as exc:
-        endpoint_result["error"] = str(exc)
+        # HTTPException covers non-HTTP replies (e.g. an SMTP banner on an
+        # HTTP port), which raise BadStatusLine and would abort the whole run.
+        endpoint_result["error"] = str(exc) or exc.__class__.__name__
         return endpoint_result
 
     selected_headers = selected_header_values(response_headers)
