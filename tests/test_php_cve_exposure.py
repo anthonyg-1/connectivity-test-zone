@@ -52,7 +52,9 @@ class PHPExposureTests(unittest.TestCase):
             "ssl": ssl,
             "urllib": urllib,
             "html": html,
-            "http": http,
+            "HTTPException": http.client.HTTPException,
+            # The script reuses `http` as a global variable; keep it shadowed here.
+            "http": {},
             "SECURITY_HEADER_SCORE_KEYS": [],
             "HTTP_BODY_LIMIT_BYTES": 4096,
             "http_timeout_seconds": 1,

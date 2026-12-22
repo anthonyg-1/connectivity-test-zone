@@ -829,7 +829,7 @@ python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_D
 import json
 import hashlib
 import html
-import http.client
+from http.client import HTTPException  # direct name: a global named `http` shadows the module
 import os
 import re
 import socket
@@ -2993,7 +2993,7 @@ def fetch_http_endpoint(candidate: Dict[str, object]) -> Dict[str, object]:
         ValueError,
         ssl.SSLError,
         urllib.error.URLError,
-        http.client.HTTPException,
+        HTTPException,
     ) as exc:
         # HTTPException covers non-HTTP replies (e.g. an SMTP banner on an
         # HTTP port), which raise BadStatusLine and would abort the whole run.
