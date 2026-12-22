@@ -567,15 +567,17 @@ downstream report generation. They do not perform automatic exploitation,
 credential attacks, payload delivery, persistence, evasion, or
 post-exploitation.
 
-### PHP CVE exposure checks
+### PHP CVE exposure checks (PHP2Shell)
 
 `--http-evidence` (`-he`) also checks `X-Powered-By` and `Server` PHP version
-banners for potential CVE-2026-109618 and CVE-2026-109619 exposure. Results appear
+banners for potential PHP2Shell (CVE-2026-109618 and CVE-2026-109619) exposure.
+`--php2shell` is a named alias that turns on `--http-evidence` for this check. Results appear
 in each HTTP endpoint's `php_cve_findings` and in the high-severity pentest hints.
 The check uses the existing GET request; it does not send exploit or memory-exhaustion payloads.
 
 ```bash
 ./connectivity-test-zone.sh -d example.com -oj -he -nu
+./connectivity-test-zone.sh -d example.com -oj --php2shell
 ```
 
 PHP's fixed supported releases are 8.2.35, 8.3.36, 8.4.27, and 8.5.12.
@@ -586,6 +588,9 @@ This is version-based triage, not confirmed exploit detection. Vendor backports
 can produce false positives; hidden, incomplete, misleading, or prerelease banners
 can produce false negatives. No finding does not establish that a server is patched.
 Confirm exposure against the installed package and its vendor advisory.
+There is no configuration-only fix for PHP2Shell. Each finding's recommendation
+also notes the related CVE-2026-115560 vector, mitigated by
+`session.upload_progress.enabled=0` until a fixed release is installed.
 
 Keep Nuclei rules current with `nuclei -ut`; as of 2026-10-21, the installed
 upstream template set v10.5.0 contains no dedicated checks for these CVEs.

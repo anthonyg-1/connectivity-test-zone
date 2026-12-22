@@ -73,6 +73,10 @@ class PHPExposureTests(unittest.TestCase):
                     all(f["assessment"] == "potentially_affected" for f in findings)
                 )
                 self.assertEqual(findings[0]["fixed_version"], f"8.{minor}.{fixed}")
+                self.assertTrue(all(f["name"] == "PHP2Shell" for f in findings))
+                self.assertIn(
+                    "session.upload_progress.enabled=0", findings[0]["recommendation"]
+                )
                 self.assertEqual(self.assess(f"8.{minor}.{fixed}"), [])
                 self.assertEqual(self.assess(f"8.{minor}.{fixed + 1}"), [])
 
