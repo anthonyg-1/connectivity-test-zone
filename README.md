@@ -25,6 +25,8 @@ administration. See [DISCLAIMER.md](DISCLAIMER.md) for details.
 - Optionally runs nmap service/version detection with `-sV --version-light`.
 - Optionally runs safe/default NSE scripts and stores structured script output.
 - Optionally checks VPN exposure: PPTP over TCP, and IKE/IPsec and L2TP over UDP.
+- Optionally reports confirmed, fix-now findings with remediation steps in
+  `actionable_findings`.
 - Attempts a TLS handshake on each open port and records discovered certificate
   metadata.
 - Optionally collects HTTP response evidence, including selected headers, page
@@ -95,6 +97,8 @@ administration. See [DISCLAIMER.md](DISCLAIMER.md) for details.
           "ports": [443],
           "issuer": "commonName=Example Issuer",
           "subject": "commonName=api.example.com",
+          "subject_alternative_names": ["api.example.com", "shop.example.net"],
+          "unrelated_subject_alternative_names": ["shop.example.net"],
           "thumbprint": "C1F4A64C8D2D3B7A2F4B1F2D5F63A1B9E1D0B938254F0B7C8A9D123456789ABC",
           "expiration": "December 15, 2026 at 11:59:59 PM UTC",
           "expired": false,
@@ -248,6 +252,54 @@ administration. See [DISCLAIMER.md](DISCLAIMER.md) for details.
       "validation": "Confirm application context before reporting."
     }
   ],
+  "actionable_findings": {
+    "checked": true,
+    "intrusive_checks": false,
+    "summary": {
+      "total": 1,
+      "severity_counts": { "critical": 0, "high": 1, "medium": 0, "low": 0 },
+      "highest_severity": "high",
+      "confirmed": 1,
+      "version_based": 0,
+      "fix_first": [
+        {
+          "id": "A-001",
+          "severity": "high",
+          "title": "Anonymous FTP login is allowed",
+          "target": "ftp.example.com",
+          "port": 21,
+          "first_step": "Disable anonymous login in the FTP server configuration."
+        }
+      ]
+    },
+    "findings": [
+      {
+        "id": "A-001",
+        "check": "FTP_ANON",
+        "severity": "high",
+        "priority": "P2",
+        "category": "authentication",
+        "title": "Anonymous FTP login is allowed",
+        "target": "ftp.example.com",
+        "ipaddress": "192.0.2.30",
+        "port": 21,
+        "confidence": "confirmed",
+        "impact": "An attacker can read files with no password. If upload is enabled, an attacker can store files.",
+        "evidence": {
+          "nse_script": "ftp-anon",
+          "output": "Anonymous FTP login allowed (FTP code 230)"
+        },
+        "cves": [],
+        "remediation": {
+          "steps": [
+            "Disable anonymous login in the FTP server configuration.",
+            "Replace FTP with SFTP and named accounts."
+          ],
+          "verification": "Run 'nmap --script ftp-anon -p <port> <target>'. The script must report no anonymous login."
+        }
+      }
+    ]
+  },
   "tool_metadata": {
     "schema_version": "2.0",
     "features_enabled": {
@@ -423,6 +475,16 @@ Options:
   --vpn                   Check VPN exposure: adds PPTP (TCP 1723) to the port
                           list if missing and probes IKE/IPsec and L2TP on
                           UDP 500, 1701, and 4500. Requires root.
+  --actionable            Report confirmed, fix-now findings with remediation
+                          steps in actionable_findings. Runs a fixed set of
+                          safe NSE scripts on open ports and requests six
+                          sensitive paths per web endpoint. Implies
+                          --service-version and --http-evidence. No exploit
+                          payloads.
+  --actionable-intrusive  Implies --actionable. Adds four NSE scripts from
+                          the nmap "intrusive" category: ssl-enum-ciphers,
+                          ssh-auth-methods, mysql-empty-password, and
+                          smtp-open-relay. Requires explicit authorization.
   -he, --http-evidence    Collect basic HTTP response evidence and advisory
                           security header assessments.
   --http-timeout          HTTP request timeout in seconds.
@@ -479,6 +541,8 @@ Common runs:
 ./connectivity-test-zone.sh -d example.com -oj -sv -he -nu
 ./connectivity-test-zone.sh -d example.com -oj -sv -he -nu -zap
 sudo ./connectivity-test-zone.sh -d example.com -oj --vpn
+./connectivity-test-zone.sh -d example.com -oj --actionable
+./connectivity-test-zone.sh -d example.com -oj --actionable-intrusive
 ./connectivity-test-zone.sh --domain example.com --ports 22,80,443
 ./connectivity-test-zone.sh -d example.com -p 22,80,443
 ./connectivity-test-zone.sh --domain example.com --outjson
@@ -595,6 +659,75 @@ also notes the related CVE-2026-115560 vector, mitigated by
 Keep Nuclei rules current with `nuclei -ut`; as of 2026-10-21, the installed
 upstream template set v10.5.0 contains no dedicated checks for these CVEs.
 The built-in banner checks run independently of Nuclei and preserve its existing coverage.
+
+### Actionable findings
+
+Use `--actionable` to get findings that a team can fix immediately. The other
+evidence features give hints that an analyst must validate. This option gives
+results from direct tests, each with remediation steps and a verification test.
+
+```bash
+./connectivity-test-zone.sh -d example.com -oj --actionable
+./connectivity-test-zone.sh -d example.com -oj --actionable-intrusive
+```
+
+`--actionable` turns on `--service-version` and `--http-evidence`. For each
+host with open ports, it does three things:
+
+- It runs a second nmap scan on the open ports only, with a fixed set of NSE
+  scripts from the nmap `safe` category: `ftp-anon`, `sslv2`, `ssl-dh-params`,
+  `ssl-heartbleed`, `ssl-poodle`, `ssl-ccs-injection`, `smb-protocols`,
+  `smb-vuln-ms17-010`, `redis-info`, `mongodb-info`, `memcached-info`, and
+  `nfs-showmount`.
+- It requests six sensitive paths on each reachable web endpoint: `/.git/HEAD`,
+  `/.env`, `/phpinfo.php`, `/server-status`, `/actuator/env`, and
+  `/wp-config.php.bak`. A path is a finding only when the status is 200 and the
+  content matches the file type. The script does not keep the file content.
+- It reads the evidence that the script already has: detected service names,
+  TLS certificates, and HTTP responses.
+
+`--actionable-intrusive` adds four NSE scripts that nmap puts in its
+`intrusive` category. Use it only when the scope owner approved this activity.
+
+| Script | What it does |
+| --- | --- |
+| `ssl-enum-ciphers` | Opens many TLS connections to list protocol versions and ciphers. |
+| `ssh-auth-methods` | Starts one SSH login to read the permitted authentication methods. |
+| `mysql-empty-password` | Tries one login with an empty password for `root` and for the anonymous user. |
+| `smtp-open-relay` | Tries 16 sender and recipient combinations. It stops before the `DATA` command, so the server sends no mail. |
+
+Neither option guesses passwords or sends exploit payloads.
+
+The checks are:
+
+| Area | Findings | Option |
+| --- | --- | --- |
+| Authentication | Anonymous FTP; Redis, MongoDB, or Memcached with no authentication | `--actionable` |
+| Authentication | MySQL empty password; SSH password authentication | `--actionable-intrusive` |
+| Clear-text protocols | Telnet; FTP with no TLS; HTTP with no redirect to HTTPS | `--actionable` |
+| Network exposure | Reachable database, RDP, VNC, SMB, and NFS exports | `--actionable` |
+| Missing patches | MS17-010, Heartbleed, OpenSSL CCS injection | `--actionable` |
+| Missing patches | PHP2Shell and Node2Shell (version-based; `--node2shell` for the Node.js check) | `--actionable` |
+| TLS | Expired certificate, SSLv2, POODLE, weak Diffie-Hellman parameters | `--actionable` |
+| TLS | TLS 1.0, TLS 1.1, SSLv3, and weak ciphers | `--actionable-intrusive` |
+| Mail | SMTP open relay | `--actionable-intrusive` |
+| Web | Six exposed sensitive files | `--actionable` |
+| SMB | SMB version 1 enabled | `--actionable` |
+
+Each finding has a `confidence` value:
+
+- `confirmed`: a direct test gave the result. The finding needs no more
+  validation before the fix.
+- `version-based`: the result comes from a version banner. Confirm the installed
+  version on the host first. Vendor backports can cause a false result.
+
+Exposure findings use the service name that nmap detects, not the port number.
+They show what the scan source can reach. A scan from inside the network shows
+internal exposure, not internet exposure.
+
+No finding does not show that a host is safe. The option does not log in, does
+not test application logic, and checks only the items in the table. A firewall,
+a WAF, or a scan timeout can hide a result.
 
 ### VPN exposure checks
 
@@ -729,12 +862,23 @@ Each result includes `tls_certificates`. The script attempts a direct TLS
 handshake against every open port found by `nmap`, accepts untrusted/self-signed
 certificates for inventory purposes, and deduplicates identical certificates by
 thumbprint. Each certificate object contains `ports`, `issuer`, `subject`,
-`subject_alternative_names`, `thumbprint`, `expiration`, `expired`,
+`subject_alternative_names`, `unrelated_subject_alternative_names`,
+`thumbprint`, `expiration`, `expired`,
 `expires_soon`, and `days_until_expiration`.
 
 `ports` lists every open port where that certificate was observed.
 `subject_alternative_names` lists the DNS names from the certificate's Subject
 Alternative Name extension.
+
+`unrelated_subject_alternative_names` lists the names from that list that are
+not inside a supplied DNS zone. A name is related when it is equal to a supplied
+domain or is a subdomain of one. For a wildcard name such as `*.example.net`,
+the script compares `example.net`. With `--domains-file`, a name inside any
+supplied domain is related. Each certificate with unrelated names also gets a
+low-severity `tls` entry in `prioritization_hints`. An unrelated name is not a
+vulnerability. It can show a shared certificate, a hosting or CDN provider, a
+related organization, or a wrong certificate on the service, so confirm who
+owns each name.
 
 `thumbprint` is the SHA-256 digest of the DER-encoded certificate, rendered as
 uppercase hexadecimal. `expiration` is rendered in UTC as a readable string such
@@ -791,6 +935,15 @@ Top-level `prioritization_hints` contains report-friendly observations such as
 externally reachable administrative services, HTTP security header hardening
 opportunities, TLS certificate expiration concerns, nuclei/ZAP findings that
 require validation, and service version evidence that may need patch validation.
+
+Top-level `actionable_findings` contains `checked`, `intrusive_checks`,
+`summary`, and `findings`. Without `--actionable`, `checked` is `false` and
+`findings` is empty. Findings are in severity order and have identifiers such
+as `A-001`. Each finding has `check`, `severity`, `priority` (`P1` to `P4`),
+`category`, `title`, `target`, `ipaddress`, `port`, `confidence`, `impact`,
+`evidence`, `cves`, and `remediation` with `steps` and `verification`.
+`summary.fix_first` lists the critical and high findings with the first
+remediation step of each.
 
 Top-level `tool_metadata` contains `schema_version`, enabled features, selected
 option values, and safety notes for downstream report agents.

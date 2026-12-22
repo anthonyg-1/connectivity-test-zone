@@ -20,6 +20,8 @@ NODE2SHELL=false
 NEMESIIS=false
 PHP2SHELL=false
 VPN=false
+ACTIONABLE=false
+ACTIONABLE_INTRUSIVE=false
 HTTP_TIMEOUT=10
 NUCLEI=false
 NUCLEI_HEADLESS=false
@@ -114,6 +116,16 @@ Options:
   --vpn                   Check VPN exposure: adds PPTP (TCP 1723) to the port
                           list if missing and probes IKE/IPsec and L2TP on
                           UDP 500, 1701, and 4500. Requires root.
+  --actionable            Report confirmed, fix-now findings with remediation
+                          steps in actionable_findings. Runs a fixed set of
+                          safe NSE scripts on open ports and requests six
+                          sensitive paths per web endpoint. Implies
+                          --service-version and --http-evidence. No exploit
+                          payloads.
+  --actionable-intrusive  Implies --actionable. Adds four NSE scripts from
+                          the nmap "intrusive" category: ssl-enum-ciphers,
+                          ssh-auth-methods, mysql-empty-password, and
+                          smtp-open-relay. Requires explicit authorization.
   -he, --http-evidence    Collect basic HTTP response evidence and advisory
                           security header assessments.
   --http-timeout          HTTP request timeout in seconds.
@@ -165,6 +177,8 @@ Examples:
   ${SCRIPT_NAME} -d example.com -oj -sv -he -nu
   ${SCRIPT_NAME} -d example.com -oj -sv -he -nu -zap
   sudo ${SCRIPT_NAME} -d example.com -oj --vpn
+  ${SCRIPT_NAME} -d example.com -oj --actionable
+  ${SCRIPT_NAME} -d example.com -oj --actionable-intrusive
   ${SCRIPT_NAME} --domain example.com --ports 22,80,443
   ${SCRIPT_NAME} -d example.com -p 22,80,443
   ${SCRIPT_NAME} --domain example.com --outjson
@@ -452,6 +466,19 @@ parse_args() {
 			;;
 		--vpn)
 			VPN=true
+			shift
+			;;
+		--actionable)
+			ACTIONABLE=true
+			SERVICE_VERSION=true
+			HTTP_EVIDENCE=true
+			shift
+			;;
+		--actionable-intrusive)
+			ACTIONABLE=true
+			ACTIONABLE_INTRUSIVE=true
+			SERVICE_VERSION=true
+			HTTP_EVIDENCE=true
 			shift
 			;;
 		-he | --http-evidence)
@@ -798,7 +825,7 @@ fi
 
 RUN_DATETIME="$(date +"%m/%d/%Y %I:%M %p %Z" | sed -E 's#^0##; s#/0#/#; s# 0([0-9]):# \1:#')"
 
-python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" "$PHP2SHELL" <<'PY'
+python3 - "$SUBS" "$PORTS" "$NMAP_SCAN_TYPE" "$JSON_TEMP" "$NMAP_TMPDIR" "$RUN_DATETIME" "$DOMAINS" "$NMAP_TIMEOUT_SECONDS" "$WAF" "$WAFW00F_TIMEOUT_SECONDS" "$IPINFO" "$WHOIS" "$SERVICE_VERSION" "$NSE" "$NSE_SCRIPTS" "$HTTP_EVIDENCE" "$HTTP_TIMEOUT" "$NUCLEI" "$NUCLEI_SEVERITIES" "$NUCLEI_TEMPLATES" "$ZAP" "$ZAP_IMAGE" "$ZAP_SPIDER_MINUTES" "$ZAP_TIMEOUT_MINUTES" "$ZAP_MAX_ENDPOINTS" "$RATE_DELAY" "$NODE2SHELL" "$NUCLEI_HEADLESS" "$NEMESIIS" "$VPN" "$PHP2SHELL" "$ACTIONABLE" "$ACTIONABLE_INTRUSIVE" <<'PY'
 import json
 import hashlib
 import html
@@ -837,6 +864,8 @@ node2shell_enabled = len(sys.argv) > 27 and sys.argv[27] == "true"
 nemesiis_enabled = len(sys.argv) > 29 and sys.argv[29] == "true"
 vpn_enabled = len(sys.argv) > 30 and sys.argv[30] == "true"
 php2shell_enabled = len(sys.argv) > 31 and sys.argv[31] == "true"
+actionable_enabled = len(sys.argv) > 32 and sys.argv[32] == "true"
+actionable_intrusive_enabled = len(sys.argv) > 33 and sys.argv[33] == "true"
 http_evidence_enabled = sys.argv[16] == "true"
 http_timeout_seconds = int(sys.argv[17])
 nuclei_enabled = sys.argv[18] == "true"
@@ -861,6 +890,7 @@ ipinfo_cache: Dict[str, Optional[Dict[str, object]]] = {}
 rdap_bootstrap_cache: Optional[Dict[str, object]] = None
 rdap_cache: Dict[str, Dict[str, Optional[str]]] = {}
 prioritization_hints: List[Dict[str, object]] = []
+actionable_findings: List[Dict[str, object]] = []
 
 domains = [
     line.strip().lower()
@@ -1784,6 +1814,22 @@ def certificate_subject_alternative_names(decoded_cert: Dict) -> List[str]:
     ]
 
 
+def unrelated_subject_alternative_names(
+    names: List[str], related_domains: List[str]
+) -> List[str]:
+    """Return the names that are not inside one of the related DNS zones."""
+    zones = [zone.lower().rstrip(".") for zone in related_domains if zone]
+    unrelated = set()
+
+    for name in names:
+        host = name.lower().rstrip(".").removeprefix("*.")
+
+        if not any(host == zone or host.endswith("." + zone) for zone in zones):
+            unrelated.add(name)
+
+    return sorted(unrelated)
+
+
 def read_tls_certificate(hostname: str, port: int) -> Optional[Dict[str, object]]:
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -1808,12 +1854,15 @@ def read_tls_certificate(hostname: str, port: int) -> Optional[Dict[str, object]
         decoded_cert.get("notAfter", "")
     )
 
+    alternative_names = certificate_subject_alternative_names(decoded_cert)
+
     return {
         "ports": [port],
         "issuer": format_certificate_name(decoded_cert.get("issuer", ())),
         "subject": format_certificate_name(decoded_cert.get("subject", ())),
-        "subject_alternative_names": certificate_subject_alternative_names(
-            decoded_cert
+        "subject_alternative_names": alternative_names,
+        "unrelated_subject_alternative_names": unrelated_subject_alternative_names(
+            alternative_names, domains
         ),
         "thumbprint": hashlib.sha256(der_cert).hexdigest().upper(),
         "expiration": expiration_details["expiration"],
@@ -3555,6 +3604,30 @@ def add_tls_hints(target: str, certificates: List[Dict[str, object]]) -> None:
     for certificate in certificates:
         cert_ports = certificate.get("ports", [])
         first_port = cert_ports[0] if cert_ports else None
+        unrelated_names = certificate.get("unrelated_subject_alternative_names") or []
+
+        if unrelated_names:
+            append_hint(
+                target=target,
+                port=first_port,
+                severity_hint="low",
+                category="tls",
+                reason=(
+                    f"A TLS certificate lists {len(unrelated_names)} subject "
+                    "alternative name(s) outside the supplied DNS zone(s)."
+                ),
+                validation=(
+                    "Confirm who owns each name. The names can show a shared "
+                    "certificate, a hosting or CDN provider, a related "
+                    "organization, or a wrong certificate on this service."
+                ),
+                evidence={
+                    "unrelated_subject_alternative_names": unrelated_names,
+                    "subject": certificate.get("subject"),
+                    "thumbprint": certificate.get("thumbprint"),
+                    "ports": cert_ports,
+                },
+            )
 
         if certificate.get("expired") is True:
             append_hint(
@@ -3585,6 +3658,826 @@ def add_tls_hints(target: str, certificates: List[Dict[str, object]]) -> None:
                     "ports": cert_ports,
                 },
             )
+
+
+ACTIONABLE_SAFE_SCRIPTS = [
+    "ftp-anon",
+    "sslv2",
+    "ssl-dh-params",
+    "ssl-heartbleed",
+    "ssl-poodle",
+    "ssl-ccs-injection",
+    "smb-protocols",
+    "smb-vuln-ms17-010",
+    "redis-info",
+    "mongodb-info",
+    "memcached-info",
+    "nfs-showmount",
+]
+# Nmap puts these scripts in its "intrusive" category. They open more
+# connections, try one empty-password login, or try to relay mail. They do not
+# guess passwords or send exploit payloads. --actionable-intrusive enables them.
+ACTIONABLE_INTRUSIVE_SCRIPTS = [
+    "ssl-enum-ciphers",
+    "ssh-auth-methods",
+    "mysql-empty-password",
+    "smtp-open-relay",
+]
+ACTIONABLE_RELAY_DOMAIN = "example.com"
+ACTIONABLE_BODY_LIMIT_BYTES = 64 * 1024
+ACTIONABLE_EVIDENCE_LIMIT = 1200
+ACTIONABLE_SEVERITY_ORDER = ["critical", "high", "medium", "low"]
+ACTIONABLE_PRIORITY = {"critical": "P1", "high": "P2", "medium": "P3", "low": "P4"}
+ACTIONABLE_DATABASE_SERVICES = {
+    "mysql": "MySQL",
+    "postgresql": "PostgreSQL",
+    "ms-sql-s": "Microsoft SQL Server",
+    "oracle-tns": "Oracle",
+    "mongodb": "MongoDB",
+    "mongod": "MongoDB",
+    "redis": "Redis",
+    "memcached": "Memcached",
+    "elasticsearch": "Elasticsearch",
+}
+ACTIONABLE_REMOTE_ADMIN_SERVICES = {
+    "ms-wbt-server": "Remote Desktop (RDP)",
+    "vnc": "VNC",
+    "vnc-http": "VNC",
+}
+ACTIONABLE_SMB_SERVICES = {"microsoft-ds", "netbios-ssn"}
+ACTIONABLE_WEAK_CIPHER_PATTERN = r"TLS_\S*(?:RC4|3DES|_DES_|NULL|EXPORT|anon|MD5)\S*"
+# Path, content pattern, title, severity. The content pattern confirms that the
+# file is real, so a custom "not found" page with status 200 gives no finding.
+ACTIONABLE_EXPOSED_PATHS = [
+    ("/.git/HEAD", r"^ref: refs/", "Git repository is exposed", "high"),
+    (
+        "/.env",
+        r"^(?:APP_|DB_|SECRET|AWS_|API_|MAIL_)[A-Z0-9_]*=",
+        "Environment file with credentials is exposed",
+        "critical",
+    ),
+    ("/phpinfo.php", r"phpinfo\(\)", "phpinfo page is exposed", "medium"),
+    (
+        "/server-status",
+        r"Apache Server Status",
+        "Apache server-status page is exposed",
+        "medium",
+    ),
+    (
+        "/actuator/env",
+        r'"propertySources"',
+        "Spring Boot actuator environment is exposed",
+        "high",
+    ),
+    (
+        "/wp-config.php.bak",
+        r"DB_PASSWORD",
+        "WordPress configuration backup is exposed",
+        "critical",
+    ),
+]
+ACTIONABLE_CHECKS = {
+    "FTP_ANON": {
+        "severity": "high",
+        "category": "authentication",
+        "title": "Anonymous FTP login is allowed",
+        "impact": "An attacker can read files with no password. If upload is enabled, an attacker can store files.",
+        "steps": [
+            "Disable anonymous login in the FTP server configuration.",
+            "Replace FTP with SFTP and named accounts.",
+        ],
+        "verification": "Run 'nmap --script ftp-anon -p <port> <target>'. The script must report no anonymous login.",
+    },
+    "FTP_CLEARTEXT": {
+        "severity": "medium",
+        "category": "clear-text protocol",
+        "title": "FTP service sends credentials in clear text",
+        "impact": "An attacker on the network path can capture credentials and data.",
+        "steps": [
+            "Replace FTP with SFTP or FTPS.",
+            "Close the FTP port at the firewall.",
+        ],
+        "verification": "Scan the port. The port must be closed or must require TLS.",
+    },
+    "TELNET": {
+        "severity": "high",
+        "category": "clear-text protocol",
+        "title": "Telnet service is open",
+        "impact": "Telnet sends passwords in clear text. An attacker on the network path can capture them.",
+        "steps": ["Disable the Telnet service.", "Use SSH for remote administration."],
+        "verification": "Scan the port. The port must be closed.",
+    },
+    "DATA_SERVICE_NO_AUTH": {
+        "severity": "critical",
+        "category": "authentication",
+        "title": "Data service answers without authentication",
+        "impact": "An attacker can read, change, or delete data with no credentials.",
+        "steps": [
+            "Block the port at the firewall immediately.",
+            "Enable authentication with a strong password.",
+            "Review the logs for access by unknown addresses.",
+        ],
+        "verification": "Connect with no credentials. The service must refuse the connection.",
+    },
+    "DATABASE_EXPOSED": {
+        "severity": "high",
+        "category": "network exposure",
+        "title": "Database service is reachable from the scan source",
+        "impact": "An attacker can try passwords or database exploits directly against the service.",
+        "steps": [
+            "Block the port at the firewall.",
+            "Allow connections from application servers only.",
+        ],
+        "verification": "Scan the port from the same source. The port must be closed or filtered.",
+    },
+    "REMOTE_ADMIN_EXPOSED": {
+        "severity": "high",
+        "category": "network exposure",
+        "title": "Remote administration service is reachable from the scan source",
+        "impact": "An attacker can try passwords or exploits against the remote access service.",
+        "steps": [
+            "Block the port at the firewall.",
+            "Allow remote access through a VPN or a jump host with multi-factor authentication only.",
+        ],
+        "verification": "Scan the port from the same source. The port must be closed or filtered.",
+    },
+    "SMB_EXPOSED": {
+        "severity": "high",
+        "category": "network exposure",
+        "title": "SMB file sharing is reachable from the scan source",
+        "impact": "An attacker can try passwords or SMB exploits against the host.",
+        "steps": ["Block ports 139 and 445 at the firewall."],
+        "verification": "Scan the ports from the same source. The ports must be closed or filtered.",
+    },
+    "SMB_V1": {
+        "severity": "high",
+        "category": "configuration",
+        "title": "SMB version 1 is enabled",
+        "impact": "SMB version 1 is obsolete and has known critical flaws.",
+        "steps": ["Disable SMB version 1 on the host."],
+        "verification": "Run 'nmap --script smb-protocols -p 445 <target>'. The output must not list SMBv1.",
+    },
+    "MS17_010": {
+        "severity": "critical",
+        "category": "missing patch",
+        "title": "Host is vulnerable to MS17-010 (EternalBlue)",
+        "impact": "An attacker can run code on the host with no credentials.",
+        "steps": [
+            "Block port 445 at the firewall immediately.",
+            "Install the MS17-010 security update.",
+            "Disable SMB version 1.",
+        ],
+        "verification": "Run 'nmap --script smb-vuln-ms17-010 -p 445 <target>'. The script must not report VULNERABLE.",
+    },
+    "NFS_EXPORTS": {
+        "severity": "medium",
+        "category": "network exposure",
+        "title": "NFS exports are visible from the scan source",
+        "impact": "An attacker can try to mount the exports and read files.",
+        "steps": [
+            "Block the NFS ports at the firewall.",
+            "Limit each export to approved hosts.",
+        ],
+        "verification": "Run 'showmount -e <target>' from the same source. The command must fail.",
+    },
+    "SSH_PASSWORD": {
+        "severity": "medium",
+        "category": "authentication",
+        "title": "SSH accepts password authentication",
+        "impact": "An attacker can try passwords. A weak or stolen password gives shell access.",
+        "steps": [
+            "Set 'PasswordAuthentication no' in the SSH server configuration.",
+            "Use SSH keys and multi-factor authentication.",
+        ],
+        "verification": "Run 'nmap --script ssh-auth-methods -p <port> <target>'. The output must not list 'password'.",
+    },
+    "SMTP_OPEN_RELAY": {
+        "severity": "high",
+        "category": "configuration",
+        "title": "SMTP server is an open relay",
+        "impact": "An attacker can send spam and phishing mail through the server.",
+        "steps": ["Limit relay to authenticated users and approved networks."],
+        "verification": "Run 'nmap --script smtp-open-relay -p <port> <target>'. All relay tests must fail.",
+    },
+    "TLS_OLD_PROTOCOL": {
+        "severity": "medium",
+        "category": "cryptography",
+        "title": "Old TLS or SSL versions are enabled",
+        "impact": "Old protocol versions have known flaws. An attacker on the network path can read or change traffic.",
+        "steps": [
+            "Disable SSL 2.0, SSL 3.0, TLS 1.0, and TLS 1.1.",
+            "Keep TLS 1.2 and TLS 1.3 only.",
+        ],
+        "verification": "Run 'nmap --script ssl-enum-ciphers -p <port> <target>'. The output must list TLS 1.2 and TLS 1.3 only.",
+    },
+    "TLS_WEAK_CIPHERS": {
+        "severity": "medium",
+        "category": "cryptography",
+        "title": "Weak TLS ciphers are enabled",
+        "impact": "An attacker on the network path has a better chance to decrypt traffic.",
+        "steps": ["Remove RC4, 3DES, DES, NULL, EXPORT, and anonymous ciphers."],
+        "verification": "Run 'nmap --script ssl-enum-ciphers -p <port> <target>'. The least strength must be A.",
+    },
+    "TLS_HEARTBLEED": {
+        "severity": "critical",
+        "category": "missing patch",
+        "title": "Service is vulnerable to Heartbleed",
+        "impact": "An attacker can read server memory, which can contain private keys and passwords.",
+        "steps": [
+            "Update OpenSSL.",
+            "Replace the TLS certificate and private key.",
+            "Reset the passwords and sessions of affected users.",
+        ],
+        "verification": "Run 'nmap --script ssl-heartbleed -p <port> <target>'. The script must not report VULNERABLE.",
+    },
+    "TLS_POODLE": {
+        "severity": "medium",
+        "category": "cryptography",
+        "title": "Service is vulnerable to POODLE",
+        "impact": "An attacker on the network path can decrypt parts of the traffic.",
+        "steps": ["Disable SSL 3.0."],
+        "verification": "Run 'nmap --script ssl-poodle -p <port> <target>'. The script must not report VULNERABLE.",
+    },
+    "TLS_CCS_INJECTION": {
+        "severity": "high",
+        "category": "missing patch",
+        "title": "Service is vulnerable to the OpenSSL CCS injection flaw",
+        "impact": "An attacker on the network path can decrypt and change traffic.",
+        "steps": ["Update OpenSSL."],
+        "verification": "Run 'nmap --script ssl-ccs-injection -p <port> <target>'. The script must not report VULNERABLE.",
+    },
+    "TLS_WEAK_DH": {
+        "severity": "medium",
+        "category": "cryptography",
+        "title": "Service uses weak Diffie-Hellman parameters",
+        "impact": "An attacker with sufficient resources can decrypt traffic.",
+        "steps": [
+            "Use a Diffie-Hellman group of 2048 bits or more.",
+            "Prefer elliptic curve key exchange.",
+        ],
+        "verification": "Run 'nmap --script ssl-dh-params -p <port> <target>'. The script must not report VULNERABLE.",
+    },
+    "TLS_CERT_EXPIRED": {
+        "severity": "high",
+        "category": "cryptography",
+        "title": "TLS certificate is expired",
+        "impact": "Clients reject the connection. Users who ignore the warning cannot detect an attacker.",
+        "steps": ["Install a new certificate from a trusted certificate authority."],
+        "verification": "Run the scan again. The certificate must show expired: false.",
+    },
+    "EXPOSED_FILE": {
+        "severity": "high",
+        "category": "information disclosure",
+        "title": "Sensitive file is exposed",
+        "impact": "The file can contain source code, credentials, or configuration data.",
+        "steps": [
+            "Remove the file from the web root or block access to it.",
+            "Change all credentials that the file contains.",
+            "Review the access logs for earlier downloads.",
+        ],
+        "verification": "Request the path. The server must return 403 or 404.",
+    },
+    "HTTP_NO_HTTPS_REDIRECT": {
+        "severity": "medium",
+        "category": "clear-text protocol",
+        "title": "HTTP service does not redirect to HTTPS",
+        "impact": "An attacker on the network path can read or change traffic, including credentials.",
+        "steps": [
+            "Redirect all HTTP requests to HTTPS.",
+            "Add the Strict-Transport-Security header to HTTPS responses.",
+        ],
+        "verification": "Request the HTTP address. The answer must be a redirect to HTTPS.",
+    },
+    "PHP2SHELL": {
+        "severity": "critical",
+        "category": "missing patch",
+        "title": "PHP version banner indicates PHP2Shell exposure",
+        "impact": "PHP2Shell lets an attacker with no account run code on the server.",
+        "steps": [
+            "Confirm the installed PHP version with 'php -v' on the host.",
+            "Update PHP to the fixed release of the branch.",
+            "Review the web server logs and the file system for signs of compromise.",
+        ],
+        "verification": "Run 'php -v' on the host. The version must be the fixed release or later.",
+    },
+    "NODE2SHELL": {
+        "severity": "high",
+        "category": "missing patch",
+        "title": "Node.js version banner indicates Node2Shell exposure",
+        "impact": "Node2Shell can let an attacker crash the process, read memory, or run code.",
+        "steps": [
+            "Confirm the installed Node.js version with 'node --version' on the host.",
+            "Update Node.js to 22.23.4, 24.22.1, 26.12.1, or later.",
+        ],
+        "verification": "Run 'node --version' on the host. The version must be a fixed release or later.",
+    },
+}
+
+
+def clip_evidence(text: object) -> str:
+    value = str(text or "").strip()
+
+    if len(value) > ACTIONABLE_EVIDENCE_LIMIT:
+        return value[:ACTIONABLE_EVIDENCE_LIMIT] + " [cut]"
+
+    return value
+
+
+def nse_reports_vulnerable(output: Optional[str]) -> bool:
+    text = output or ""
+    return "VULNERABLE" in text and "NOT VULNERABLE" not in text
+
+
+def actionable_finding(
+    check: str,
+    target: str,
+    ipaddress: str,
+    port: Optional[int],
+    evidence: Dict[str, object],
+    *,
+    title: Optional[str] = None,
+    severity: Optional[str] = None,
+    confidence: str = "confirmed",
+    cves: Optional[List[str]] = None,
+    steps: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    spec = ACTIONABLE_CHECKS[check]
+    finding_severity = severity or str(spec["severity"])
+
+    return {
+        "id": "",
+        "check": check,
+        "severity": finding_severity,
+        "priority": ACTIONABLE_PRIORITY[finding_severity],
+        "category": spec["category"],
+        "title": title or spec["title"],
+        "target": target,
+        "ipaddress": ipaddress,
+        "port": port,
+        "confidence": confidence,
+        "impact": spec["impact"],
+        "evidence": evidence,
+        "cves": cves or [],
+        "remediation": {
+            "steps": steps or spec["steps"],
+            "verification": spec["verification"],
+        },
+    }
+
+
+def scan_actionable_scripts(
+    hostname: str, open_ports: List[int]
+) -> Dict[int, Dict[str, str]]:
+    scripts_by_port: Dict[int, Dict[str, str]] = {}
+
+    if not actionable_enabled or not open_ports:
+        return scripts_by_port
+
+    script_names = list(ACTIONABLE_SAFE_SCRIPTS)
+    timeout_seconds = max(effective_nmap_timeout_seconds, 300)
+
+    with tempfile.NamedTemporaryFile(
+        prefix="nmap-actionable-",
+        suffix=".xml",
+        dir=nmap_tmpdir,
+        delete=True,
+    ) as tmp:
+        cmd = [
+            "nmap",
+            nmap_scan_type,
+            "-Pn",
+            "-sV",
+            "--version-light",
+            "--host-timeout",
+            f"{timeout_seconds}s",
+            "-p",
+            ",".join(str(port) for port in open_ports),
+        ]
+
+        if actionable_intrusive_enabled:
+            script_names.extend(ACTIONABLE_INTRUSIVE_SCRIPTS)
+            cmd.extend(
+                [
+                    "--script-args",
+                    f"smtp-open-relay.domain={ACTIONABLE_RELAY_DOMAIN}",
+                ]
+            )
+
+        cmd.extend(["--script", ",".join(script_names), "-oX", tmp.name, hostname])
+
+        try:
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=timeout_seconds + 10,
+                text=True,
+            )
+        except subprocess.TimeoutExpired:
+            return scripts_by_port
+
+        try:
+            tree = ET.parse(tmp.name)
+        except ET.ParseError:
+            return scripts_by_port
+
+    for port in tree.getroot().findall(".//ports/port"):
+        port_id = port.attrib.get("portid")
+
+        if not port_id or not port_id.isdigit():
+            continue
+
+        for entry in script_entries(port, int(port_id)):
+            scripts_by_port.setdefault(int(port_id), {})[str(entry["script_id"])] = str(
+                entry["output"]
+            )
+
+    return scripts_by_port
+
+
+def assess_actionable_services(
+    target: str,
+    ipaddress: str,
+    services: List[Dict[str, object]],
+    scripts_by_port: Dict[int, Dict[str, str]],
+) -> List[Dict[str, object]]:
+    findings: List[Dict[str, object]] = []
+
+    def add(check: str, port: int, evidence: Dict[str, object], **kwargs) -> None:
+        findings.append(
+            actionable_finding(check, target, ipaddress, port, evidence, **kwargs)
+        )
+
+    def script_evidence(script_id: str, output: str) -> Dict[str, object]:
+        return {"nse_script": script_id, "output": clip_evidence(output)}
+
+    for service in services:
+        port = int(service["port"])
+        name = str(service.get("name") or "").lower()
+        tunnel = str(service.get("tunnel") or "").lower()
+        scripts = scripts_by_port.get(port, {})
+        service_evidence: Dict[str, object] = {
+            "service": service.get("name"),
+            "product": service.get("product"),
+            "version": service.get("version"),
+        }
+
+        # Services that must not be reachable from an external scan source.
+        if name in ACTIONABLE_DATABASE_SERVICES:
+            add(
+                "DATABASE_EXPOSED",
+                port,
+                service_evidence,
+                title=f"{ACTIONABLE_DATABASE_SERVICES[name]} is reachable from the scan source",
+            )
+        elif name in ACTIONABLE_REMOTE_ADMIN_SERVICES:
+            add(
+                "REMOTE_ADMIN_EXPOSED",
+                port,
+                service_evidence,
+                title=f"{ACTIONABLE_REMOTE_ADMIN_SERVICES[name]} is reachable from the scan source",
+            )
+        elif name in ACTIONABLE_SMB_SERVICES:
+            add("SMB_EXPOSED", port, service_evidence)
+        elif name == "telnet":
+            add("TELNET", port, service_evidence)
+        elif name == "ftp" and tunnel != "ssl":
+            add("FTP_CLEARTEXT", port, service_evidence)
+
+        # Authentication
+        ftp_anon = scripts.get("ftp-anon", "")
+        if "Anonymous FTP login allowed" in ftp_anon:
+            add("FTP_ANON", port, script_evidence("ftp-anon", ftp_anon))
+
+        mysql_empty = scripts.get("mysql-empty-password", "")
+        if "empty password" in mysql_empty:
+            add(
+                "DATA_SERVICE_NO_AUTH",
+                port,
+                script_evidence("mysql-empty-password", mysql_empty),
+                title="MySQL account has an empty password",
+            )
+
+        # These scripts print server details only when the service gives
+        # access with no credentials.
+        for script_id, marker, label in (
+            ("redis-info", "version", "Redis"),
+            ("mongodb-info", "version", "MongoDB"),
+            ("memcached-info", "uptime", "Memcached"),
+        ):
+            output = scripts.get(script_id, "")
+            if marker in output.lower():
+                add(
+                    "DATA_SERVICE_NO_AUTH",
+                    port,
+                    script_evidence(script_id, output),
+                    title=f"{label} answers without authentication",
+                )
+
+        nfs_exports = scripts.get("nfs-showmount", "")
+        if nfs_exports.strip():
+            add("NFS_EXPORTS", port, script_evidence("nfs-showmount", nfs_exports))
+
+        ssh_methods = scripts.get("ssh-auth-methods", "")
+        if re.search(r"^\s*password\s*$", ssh_methods, re.MULTILINE):
+            add("SSH_PASSWORD", port, script_evidence("ssh-auth-methods", ssh_methods))
+
+        # SMB
+        smb_protocols = scripts.get("smb-protocols", "")
+        if "SMBv1" in smb_protocols:
+            add("SMB_V1", port, script_evidence("smb-protocols", smb_protocols))
+
+        ms17_010 = scripts.get("smb-vuln-ms17-010", "")
+        if nse_reports_vulnerable(ms17_010):
+            add(
+                "MS17_010",
+                port,
+                script_evidence("smb-vuln-ms17-010", ms17_010),
+                cves=["CVE-2017-0143"],
+            )
+
+        # SMTP
+        relay = scripts.get("smtp-open-relay", "")
+        if "Server is an open relay" in relay:
+            add("SMTP_OPEN_RELAY", port, script_evidence("smtp-open-relay", relay))
+
+        # TLS
+        ciphers = scripts.get("ssl-enum-ciphers", "")
+        old_versions = [
+            version
+            for version in re.findall(
+                r"^\s*(SSLv3|TLSv1\.[0-3]):", ciphers, re.MULTILINE
+            )
+            if version in {"SSLv3", "TLSv1.0", "TLSv1.1"}
+        ]
+        if "SSLv2 supported" in scripts.get("sslv2", ""):
+            old_versions.insert(0, "SSLv2")
+        if old_versions:
+            add(
+                "TLS_OLD_PROTOCOL",
+                port,
+                {"enabled_old_versions": old_versions},
+                severity="high" if {"SSLv2", "SSLv3"} & set(old_versions) else None,
+            )
+
+        weak_ciphers = sorted(
+            set(re.findall(r"(" + ACTIONABLE_WEAK_CIPHER_PATTERN + r")", ciphers))
+        )
+        if weak_ciphers:
+            add("TLS_WEAK_CIPHERS", port, {"weak_ciphers": weak_ciphers})
+
+        for script_id, check, cves in (
+            ("ssl-heartbleed", "TLS_HEARTBLEED", ["CVE-2014-0160"]),
+            ("ssl-poodle", "TLS_POODLE", ["CVE-2014-3566"]),
+            ("ssl-ccs-injection", "TLS_CCS_INJECTION", ["CVE-2014-0224"]),
+            ("ssl-dh-params", "TLS_WEAK_DH", []),
+        ):
+            output = scripts.get(script_id, "")
+            if nse_reports_vulnerable(output):
+                add(check, port, script_evidence(script_id, output), cves=cves)
+
+    return findings
+
+
+def assess_actionable_tls_certificates(
+    target: str, ipaddress: str, certificates: List[Dict[str, object]]
+) -> List[Dict[str, object]]:
+    findings = []
+
+    for certificate in certificates:
+        if certificate.get("expired") is not True:
+            continue
+
+        cert_ports = certificate.get("ports") or []
+        findings.append(
+            actionable_finding(
+                "TLS_CERT_EXPIRED",
+                target,
+                ipaddress,
+                cert_ports[0] if cert_ports else None,
+                {
+                    "subject": certificate.get("subject"),
+                    "expiration": certificate.get("expiration"),
+                    "thumbprint": certificate.get("thumbprint"),
+                    "ports": cert_ports,
+                },
+            )
+        )
+
+    return findings
+
+
+def assess_actionable_http(
+    target: str, ipaddress: str, http: Dict[str, object]
+) -> List[Dict[str, object]]:
+    findings = []
+
+    for endpoint in http.get("endpoints", []):
+        if not endpoint.get("reachable"):
+            continue
+
+        url = str(endpoint.get("url") or "")
+        port = endpoint.get("port")
+        php_findings = endpoint.get("php_cve_findings") or []
+
+        if php_findings:
+            first = php_findings[0]
+            fixed_version = first.get("fixed_version")
+            steps = list(ACTIONABLE_CHECKS["PHP2SHELL"]["steps"])
+            steps[1] = (
+                f"Update PHP to {fixed_version} or later."
+                if fixed_version
+                else "Move to a supported PHP branch that has the PHP2Shell fix."
+            )
+            findings.append(
+                actionable_finding(
+                    "PHP2SHELL",
+                    target,
+                    ipaddress,
+                    port,
+                    {
+                        "url": url,
+                        "php_version": first.get("version"),
+                        "fixed_version": fixed_version,
+                    },
+                    confidence="version-based",
+                    cves=sorted({str(item.get("cve")) for item in php_findings}),
+                    steps=steps,
+                )
+            )
+
+        node2shell = endpoint.get("node2shell") or {}
+        if node2shell.get("assessment") == "potentially_affected":
+            findings.append(
+                actionable_finding(
+                    "NODE2SHELL",
+                    target,
+                    ipaddress,
+                    port,
+                    {"url": url, "banner_evidence": node2shell.get("evidence")},
+                    confidence="version-based",
+                    cves=["CVE-2026-111497"],
+                )
+            )
+
+        status_code = endpoint.get("status_code")
+        final_url = str(endpoint.get("final_url") or "")
+        if (
+            url.startswith("http://")
+            and final_url.startswith("http://")
+            and isinstance(status_code, int)
+            and 200 <= status_code < 300
+        ):
+            findings.append(
+                actionable_finding(
+                    "HTTP_NO_HTTPS_REDIRECT",
+                    target,
+                    ipaddress,
+                    port,
+                    {"url": url, "final_url": final_url, "status_code": status_code},
+                )
+            )
+
+    return findings
+
+
+def check_exposed_paths(
+    target: str, ipaddress: str, candidate: Dict[str, object]
+) -> List[Dict[str, object]]:
+    findings = []
+    base_url = str(candidate["url"]).rstrip("/")
+    base_host = urllib.parse.urlsplit(base_url).hostname
+    context = ssl._create_unverified_context()
+
+    for path, pattern, title, severity in ACTIONABLE_EXPOSED_PATHS:
+        rate_delay()
+        request = urllib.request.Request(
+            base_url + path,
+            method="GET",
+            headers={"User-Agent": "connectivity-test-zone"},
+        )
+
+        try:
+            with urllib.request.urlopen(
+                request, timeout=http_timeout_seconds, context=context
+            ) as response:
+                status_code = response.getcode()
+                final_url = response.geturl()
+                body = response.read(ACTIONABLE_BODY_LIMIT_BYTES)
+        except (OSError, TimeoutError, ValueError, ssl.SSLError, urllib.error.URLError):
+            continue
+
+        # A redirect to a different host says nothing about this host.
+        if urllib.parse.urlsplit(final_url).hostname != base_host:
+            continue
+
+        text = body.decode("utf-8", errors="replace")
+
+        if status_code != 200 or not re.search(pattern, text, re.MULTILINE):
+            continue
+
+        # The file content is not kept, because it can contain secrets.
+        findings.append(
+            actionable_finding(
+                "EXPOSED_FILE",
+                target,
+                ipaddress,
+                int(candidate["port"]),
+                {
+                    "url": base_url + path,
+                    "status_code": status_code,
+                    "content_matches_file_type": True,
+                    "content_retained": False,
+                },
+                title=title,
+                severity=severity,
+            )
+        )
+
+    return findings
+
+
+def collect_actionable_findings(
+    target: str,
+    ipaddress: str,
+    open_ports: List[int],
+    services: List[Dict[str, object]],
+    certificates: List[Dict[str, object]],
+    http: Dict[str, object],
+    http_candidates: List[Dict[str, object]],
+) -> List[Dict[str, object]]:
+    if not actionable_enabled:
+        return []
+
+    scripts_by_port = scan_actionable_scripts(target, open_ports)
+    findings = assess_actionable_services(target, ipaddress, services, scripts_by_port)
+    findings.extend(assess_actionable_tls_certificates(target, ipaddress, certificates))
+    findings.extend(assess_actionable_http(target, ipaddress, http))
+    reachable_urls = {
+        str(endpoint.get("url"))
+        for endpoint in http.get("endpoints", [])
+        if endpoint.get("reachable")
+    }
+
+    for candidate in http_candidates:
+        if str(candidate["url"]) in reachable_urls:
+            findings.extend(check_exposed_paths(target, ipaddress, candidate))
+
+    return findings
+
+
+def finalize_actionable_findings(
+    findings: List[Dict[str, object]],
+) -> Dict[str, object]:
+    ordered = sorted(
+        findings,
+        key=lambda item: (
+            ACTIONABLE_SEVERITY_ORDER.index(str(item["severity"])),
+            str(item["target"]),
+            item["port"] if isinstance(item["port"], int) else 0,
+            str(item["title"]),
+        ),
+    )
+
+    for number, finding in enumerate(ordered, start=1):
+        finding["id"] = f"A-{number:03d}"
+
+    counts = {
+        severity: sum(1 for item in ordered if item["severity"] == severity)
+        for severity in ACTIONABLE_SEVERITY_ORDER
+    }
+
+    return {
+        "checked": actionable_enabled,
+        "intrusive_checks": actionable_intrusive_enabled,
+        "summary": {
+            "total": len(ordered),
+            "severity_counts": counts,
+            "highest_severity": next(
+                (s for s in ACTIONABLE_SEVERITY_ORDER if counts[s]), None
+            ),
+            "confirmed": sum(
+                1 for item in ordered if item["confidence"] == "confirmed"
+            ),
+            "version_based": sum(
+                1 for item in ordered if item["confidence"] == "version-based"
+            ),
+            "fix_first": [
+                {
+                    "id": item["id"],
+                    "severity": item["severity"],
+                    "title": item["title"],
+                    "target": item["target"],
+                    "port": item["port"],
+                    "first_step": item["remediation"]["steps"][0],
+                }
+                for item in ordered
+                if item["severity"] in {"critical", "high"}
+            ],
+        },
+        "findings": ordered,
+    }
 
 
 total = len(targets)
@@ -3629,6 +4522,17 @@ for index, target in enumerate(targets, start=1):
     add_vpn_hints(target, vpn)
     add_service_version_hints(target, services)
     add_tls_hints(target, tls_certificates)
+    actionable_findings.extend(
+        collect_actionable_findings(
+            target,
+            ipaddress,
+            open_ports,
+            services,
+            tls_certificates,
+            http,
+            http_candidates,
+        )
+    )
     target_result = {
         "target": target,
         "ipaddress": ipaddress,
@@ -3661,6 +4565,8 @@ tool_metadata = {
         "nemesiis": nemesiis_enabled,
         "php2shell": php2shell_enabled or http_evidence_enabled,
         "vpn": vpn_enabled,
+        "actionable": actionable_enabled,
+        "actionable_intrusive": actionable_intrusive_enabled,
         "service_version": service_version_enabled,
         "nse": nse_enabled,
         "http_evidence": http_evidence_enabled,
@@ -3683,6 +4589,10 @@ tool_metadata = {
         "Nuclei findings are hypotheses requiring analyst validation.",
         "OWASP ZAP baseline findings are passive-scan evidence requiring validation.",
         "Prioritization hints are advisory and do not replace analyst judgment.",
+        (
+            "Actionable findings with confidence 'confirmed' come from a direct "
+            "test result; 'version-based' findings need a version check on the host."
+        ),
     ],
 }
 prioritization_hints = sorted(
@@ -3704,6 +4614,7 @@ if len(domains) == 1:
         "nuclei": nuclei,
         "zap": zap,
         "prioritization_hints": prioritization_hints,
+        "actionable_findings": finalize_actionable_findings(actionable_findings),
         "tool_metadata": tool_metadata,
     }
 
@@ -3718,6 +4629,7 @@ else:
         "nuclei": nuclei,
         "zap": zap,
         "prioritization_hints": prioritization_hints,
+        "actionable_findings": finalize_actionable_findings(actionable_findings),
         "tool_metadata": tool_metadata,
     }
 
