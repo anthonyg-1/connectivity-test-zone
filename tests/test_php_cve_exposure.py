@@ -2,6 +2,7 @@
 
 import ast
 import html
+import http.client
 import re
 import ssl
 import typing
@@ -51,6 +52,9 @@ class PHPExposureTests(unittest.TestCase):
             "ssl": ssl,
             "urllib": urllib,
             "html": html,
+            "HTTPException": http.client.HTTPException,
+            # The script reuses `http` as a global variable; keep it shadowed here.
+            "http": {},
             "SECURITY_HEADER_SCORE_KEYS": [],
             "HTTP_BODY_LIMIT_BYTES": 4096,
             "http_timeout_seconds": 1,
@@ -140,6 +144,14 @@ class PHPExposureTests(unittest.TestCase):
             result = self.ns["fetch_http_endpoint"](candidate)
             self.assertEqual(result["php_cve_findings"], [])
             self.assertFalse(result["reachable"])
+        with patch.object(
+            urllib.request,
+            "urlopen",
+            side_effect=http.client.BadStatusLine("220 smtp.example.com ESMTP"),
+        ):
+            result = self.ns["fetch_http_endpoint"](candidate)
+            self.assertFalse(result["reachable"])
+            self.assertIn("220 smtp.example.com", result["error"])
 
 
 if __name__ == "__main__":
